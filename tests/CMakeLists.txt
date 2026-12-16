@@ -43,6 +43,7 @@ add_library(zx_test_lib STATIC
     src/app_support_tests.cpp
     src/collection_tests.cpp
     src/updater_tests.cpp
+    src/recomplauncher_tests.cpp
     src/front_end_tests.cpp
     src/game_setup_tests.cpp
     src/settings_tests.cpp

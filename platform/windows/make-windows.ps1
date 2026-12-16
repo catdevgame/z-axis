@@ -887,6 +887,8 @@ licence is in FFMPEG-LICENSE.txt. SDL3 is under the zlib licence. The menu's
 font, Michroma, is under the SIL Open Font License 1.1 (fonts\Michroma-OFL.txt).
 "@ | Set-Content -Path (Join-Path $AppDir "README.txt")
 }
+# What RecompLauncher reads, beside the program.
+if ($NoGameData) { Copy-Item (Join-Path $ZaxisTree "recomplauncher.json") (Join-Path $AppDir "recomplauncher.json") }
 # The licences (the tree's LICENSE and NOTICE; FFmpeg's own COPYING.LGPLv2.1, third_party\licenses), as every package
 # carries them.
 Copy-Item (Join-Path $ZaxisTree "LICENSE") (Join-Path $AppDir "LICENSE.txt")

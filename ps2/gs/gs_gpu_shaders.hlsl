@@ -2,6 +2,9 @@
 // compiled at build time by DXC (Shader Model 6.0, HLSL 2021) into DXIL
 // headers. A line by line translation of gs_gpu_shaders_msl.h: keep the two
 // in step. Variants of gs_fs come from GS_SLOW and GS_DEPTH_OUT (-D).
+// GS_PLAIN_VARYINGS (-D, SPIR-V only) is the variant of the three vertex
+// shaders and of gs_fs for a Vulkan GPU without shaderClipDistance (ARM's
+// Mali): no clip distance and no noperspective varying, see VSOut and NVSOut.
 //
 // Bindings follow SDL_gpu.h for HLSL: vertex uniforms b0 space1; fragment
 // textures t0-3 and samplers s0-3 in space2, fragment uniforms b0 space3;
@@ -12,6 +15,9 @@
 #endif
 #ifndef GS_DEPTH_OUT
 #define GS_DEPTH_OUT 0
+#endif
+#ifndef GS_PLAIN_VARYINGS
+#define GS_PLAIN_VARYINGS 0
 #endif
 
 // Android (Vulkan): SPIR-V from the NDK's glslc, whose HLSL has no select().
@@ -29,12 +35,26 @@ struct VSIn
 
 // Colour and STQ are interpolated linearly on screen, as the GS does (the
 // GS-path vertices have w = 1; native draws give the real w for clipping).
+// GS_PLAIN_VARYINGS: the Mali-G1's noperspective varyings warp a large
+// triangle's texture near the camera (2026-12-06, a wall beside the skater),
+// so that variant has none: colour and STQ go out times w, interpolated in
+// perspective as every 3D game's varyings are, with w itself, and gs_fs
+// divides by it: a times w over w, both in perspective, is a linear on
+// screen.
 struct VSOut
 {
     float4 position : SV_Position;
+#if GS_PLAIN_VARYINGS
+    float4 color : TEXCOORD0; // times w
+    float4 tex : TEXCOORD1;   // times w
+    nointerpolation float4 uvBounds : TEXCOORD2;
+    float drop : TEXCOORD3; // NVSOut's: 0 here
+    float w : TEXCOORD4;    // 1 here
+#else
     noperspective float4 color : TEXCOORD0;
     noperspective float4 tex : TEXCOORD1;
     nointerpolation float4 uvBounds : TEXCOORD2;
+#endif
 };
 
 cbuffer VSUniforms : register(b0, space1)
@@ -49,6 +69,10 @@ VSOut gs_vs(VSIn i)
     o.color = i.color;
     o.tex = i.tex;
     o.uvBounds = i.uvBounds;
+#if GS_PLAIN_VARYINGS
+    o.drop = 0.0;
+    o.w = 1.0;
+#endif
     return o;
 }
 
@@ -96,13 +120,25 @@ ConstantBuffer<NVSUniforms> nvu : register(b0, space1);
 // A native draw's vertex output: a fragment's, and the clip distance that
 // leaves out a triangle the microprogram would not draw (one of its
 // vertices -1, the others 0: nothing of it is >= 0 but an edge).
+// GS_PLAIN_VARYINGS: a GPU without clip distances gets the same value as
+// a varying (VSOut's drop), and gs_fs discards every fragment of such a
+// triangle: there the value is under 0 or, on that edge, 0 with a slope; in
+// every other triangle it is 0 throughout.
 struct NVSOut
 {
     float4 position : SV_Position;
+#if GS_PLAIN_VARYINGS
+    float4 color : TEXCOORD0;
+    float4 tex : TEXCOORD1;
+    nointerpolation float4 uvBounds : TEXCOORD2;
+    float drop : TEXCOORD3;
+    float w : TEXCOORD4;
+#else
     noperspective float4 color : TEXCOORD0;
     noperspective float4 tex : TEXCOORD1;
     nointerpolation float4 uvBounds : TEXCOORD2;
     float clip : SV_ClipDistance0;
+#endif
 };
 
 // The VU's CLIPw.xyz flags against |max(w, 0)| (gsNativeClipFlags).
@@ -127,7 +163,14 @@ NVSOut nativeOut(float4 h, float4 c, float2 st, float4 b, float q, float drop, f
     o.color = perspectiveColour ? c * q : c;
     o.tex = float4(st.x * q, st.y * q, q, misc.w);
     o.uvBounds = b * float4(misc.y, misc.z, misc.y, misc.z);
+#if GS_PLAIN_VARYINGS
+    o.color *= w;
+    o.tex *= w;
+    o.drop = drop;
+    o.w = w;
+#else
     o.clip = drop;
+#endif
     return o;
 }
 
@@ -629,6 +672,15 @@ struct FSOut
 FSOut gs_fs(VSOut i)
 {
     FSOut o;
+#if GS_PLAIN_VARYINGS
+    // A triangle the microprogram would not draw (NVSOut).
+    if (i.drop < 0.0 || ddx(i.drop) != 0.0 || ddy(i.drop) != 0.0)
+        discard;
+    // Colour and STQ linear on screen, from their products with w (VSOut).
+    const float perW = 1.0 / i.w;
+    i.color *= perW;
+    i.tex *= perW;
+#endif
     const float4 vc = (u.cfg0.x & F_PERSP_COLOR) != 0u ? i.color / i.tex.z : i.color;
     uint4 c = uint4(clamp((u.cfg0.x & F_EXACT_COLOR) != 0u ? roundAway4(vc) : floor(vc), 0.0, 255.0));
 

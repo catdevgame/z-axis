@@ -316,7 +316,14 @@ game's own GS registers, as for a primitive.
   flags of `[x y z 1] * clipTransform`, a clip distance of -1 at a flagged
   vertex and 0 elsewhere, so nothing of such a triangle but an edge is kept
   (the sky's triangles behind the near side, the skinned ones outside the
-  guard band or the depth range).
+  guard band or the depth range). A Vulkan GPU without `shaderClipDistance`
+  (ARM's Mali; SDL makes its device only when told to do without:
+  `ps2_host::createGpuDevice`) runs the SPIR-V shaders' `GS_PLAIN_VARYINGS`
+  copies instead: the same value as a varying, and `gs_fs` discards the
+  fragments where it is under 0 or has a slope (all of such a triangle).
+  Those copies have no `noperspective` varying either (the Mali-G1 warps a
+  large triangle's texture near the camera with them): colour and STQ go out
+  times w with w, in perspective, and `gs_fs` divides.
 - **Skinned meshes** (`GSNativeMesh::skin`, `GSNativeDraw::skin`): a
   second vertex stream of `GSNativeSkinWeights` (four bones as palette
   rows, weights in sixteenths) in the same buffer after the vertices,
@@ -572,7 +579,8 @@ without it. The arithmetic is `gs/gs_interpolate.h` (unit tests
   buffer's copy: the last real frame) are as B has them. The picture goes to
   one of two textures of its own, shown by the window as a presented one.
 - **Two ways to make it** (`gs_interpolate::Method`, `ZX_INTERP_METHOD=replay|warp`): the replay above, and the
-  warp, Android's (a handheld's GPU spends most of a 60 Hz refresh on the game's own frame, and a replay costs
+  warp, Android's, where the setting is not offered since 1.4.1 (its pictures blur the game's own, most at a lower
+  frame rate; `ZX_INTERPOLATION=on` still runs it, for work on it) (a handheld's GPU spends most of a 60 Hz refresh on the game's own frame, and a replay costs
   about as much again: on the Thor at 2x full height 27 ms of GPU a picture, and the game's frames fell to 53 a
   second). With the warp a frame keeps only its motions (for the camera), which colour target each depth target
   drew with, and at its Present a copy of the scene's depth (the depth target most of its native draws used): no

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests of the checks here: fncheck_corpus's frame table keys, runtime keys (objcode) and crash message, readable_args' formats and calls,
-readable_localscan's games, release_check's build-machine paths. The z-axis tree's own tools (readable_digest, readable_symbols, readable_entries) are
+readable_localscan's games, release_check's build-machine paths, public_scan's added lines. The z-axis tree's own tools (readable_digest, readable_symbols, readable_entries) are
 tested in the tree, tools/readable/readable_tools_test.py. The tree: ztree.py ($ZAXIS_TREE, the checkout the folder
 is in, ZAXIS_MAIN).
 
@@ -24,6 +24,7 @@ import readable_digest  # noqa: E402
 import readable_args  # noqa: E402
 import career_ab  # noqa: E402
 import release_check  # noqa: E402
+import public_scan  # noqa: E402
 import subprocess  # noqa: E402
 
 
@@ -1119,6 +1120,179 @@ class ReleaseCheckText(unittest.TestCase):
     def test_how_differs(self):
         self.assertEqual(release_check.how_differs(b'ab\r\n', b'ab\n'),
                          '4 bytes, 1 CRs; the tree\'s 3, 0 CRs; first difference at byte 2')
+
+
+class ReleaseCheckLauncher(unittest.TestCase):
+    """release_check.launcher_file: a package without the tree's recomplauncher.json, or one whose program is not in the
+    package, is refused (a launcher then cannot set the release up or start it)."""
+
+    TOLD = b'{"start": {"program": ["Z.app", "Z.exe"]},\n "prepare": {"program": ["Z.app", "Z.exe"]}}\n'
+
+    def check(self, data, program='Z.exe'):
+        d = tempfile.mkdtemp()
+        try:
+            tree, root = os.path.join(d, 'tree'), os.path.join(d, 'package')
+            for top, told in ((tree, self.TOLD), (root, data)):
+                os.makedirs(top)
+                if told is not None:
+                    with open(os.path.join(top, release_check.LAUNCHER), 'wb') as f:
+                        f.write(told)
+            with open(os.path.join(root, program), 'wb'):
+                pass
+            c = release_check.Check('t', tree, '1.4.1', [], False)
+            with contextlib.redirect_stdout(io.StringIO()):
+                release_check.launcher_file(c, root, 'package')
+            return c.problems
+        finally:
+            shutil.rmtree(d)
+
+    def test_the_trees(self):
+        self.assertEqual(self.check(self.TOLD), [])
+        self.assertEqual(self.check(self.TOLD.replace(b'\n', b'\r\n')), [])   # (a Windows checkout's)
+
+    def test_refused(self):
+        self.assertEqual(len(self.check(None)), 1)
+        self.assertEqual(len(self.check(self.TOLD.replace(b'Z.app', b'Y.app'))), 1)
+        self.assertEqual(len(self.check(self.TOLD, program='Other.exe')), 2)
+
+
+class AddedMiddleDot(unittest.TestCase):
+    """public_scan --added (lanecheck's paths step): a line a lane adds that holds the middle dot character (U+00B7)
+    is a text.middle-dot finding at its file and line, in any file the step reads (the workshop's and the round logs
+    too, committed or not); a line that was already there, or one the lane removes, is none."""
+
+    DOT = '\u00b7'
+    RULE = 'text.middle-dot'
+    SCAN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'public_scan.py')
+
+    def setUp(self):
+        self.repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.repo)
+        self.git('init', '-q')
+        self.write('docs/old.md', f'one\nfps {self.DOT} ms\nthree\n')
+        self.write('docs/clean.md', 'one\ntwo\nthree\n')
+        for name in public_scan.LESS_HELD_SAMPLES:
+            self.write(name, 'a line\n')
+        self.base = self.commit('base')
+
+    def git(self, *args):
+        # (this repository's own settings only: no hook, signing or identity of the machine's)
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+        return subprocess.run(('git', '-C', self.repo, '-c', 'user.name=t', '-c', 'user.email=t@example.org') + args,
+                              check=True, capture_output=True, text=True, timeout=60, env=env).stdout
+
+    def write(self, name, text):
+        full = os.path.join(self.repo, *name.split('/'))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, 'wb') as f:
+            f.write(text.encode('utf-8'))
+
+    def commit(self, message):
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', message)
+        return self.git('rev-parse', 'HEAD').strip()
+
+    def found(self, allow=()):
+        """Where --added finds the rule since the base: ['path:line', ...]."""
+        s = public_scan.Scanner(public_scan.RULES, list(allow))
+        public_scan.scan_added(s, self.repo, self.base)
+        return sorted(where for where, _, _ in s.findings.get(self.RULE, []))
+
+    def run_scan(self, *args):
+        return subprocess.run([sys.executable, '-I', self.SCAN, '--repo', self.repo, '--allow', '', *args],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_the_rule_is_listed(self):
+        rows = [line.split('\t') for line in self.run_scan('--list-rules').stdout.splitlines()]
+        self.assertEqual([row[1] for row in rows if row[0] == self.RULE], ['added'])
+
+    def test_a_committed_added_line(self):
+        self.assertEqual(self.found(), [])
+        self.write('docs/clean.md', f'one\ntwo\nthree\nfour\nscore {self.DOT} goals\n')
+        self.assertEqual(self.found(), ['docs/clean.md:5'])   # (in the working tree)
+        self.commit('a lane')
+        self.assertEqual(self.found(), ['docs/clean.md:5'])   # (and committed)
+
+    def test_a_new_file_not_committed(self):
+        self.write('tools/new.py', f'# one\n# two {self.DOT}\n\nx = "{self.DOT}"\n')
+        self.assertEqual(self.found(), ['tools/new.py:2', 'tools/new.py:4'])
+
+    def test_a_line_already_there_is_not_the_lanes(self):
+        self.write('docs/old.md', f'one, changed\nfps {self.DOT} ms\nthree\nfour\n')   # (its other lines change)
+        self.assertEqual(self.found(), [])
+        self.commit('a lane')
+        self.assertEqual(self.found(), [])
+
+    def test_a_moved_files_lines_are_not_the_lanes(self):
+        text = f'fps {self.DOT} ms\n' + ''.join(f'line {n} of a file that moves\n' for n in range(2, 21))
+        self.write('docs/long.md', text)
+        self.base = self.commit('a base with a longer file')
+        self.git('mv', 'docs/long.md', 'docs/moved.md')
+        self.assertEqual(self.found(), [])   # (as git mv leaves it: staged)
+        self.write('docs/moved.md', text.replace('line 7 of', 'line seven of') + f'last {self.DOT}\n')
+        self.commit('a move and a change')   # (what git still sees as the same file: the added line alone)
+        self.assertEqual(self.found(), ['docs/moved.md:21'])
+
+    def test_a_removed_line_is_not_the_lanes(self):
+        self.write('docs/old.md', 'one\nthree\n')
+        self.assertEqual(self.found(), [])
+        self.commit('a lane')
+        self.assertEqual(self.found(), [])
+        self.git('rm', '-q', 'docs/clean.md')
+        self.write('docs/old.md', f'fps {self.DOT} ms\n')   # (put back, the base's line again: none added)
+        self.assertEqual(self.found(), [])
+
+    def test_the_workshops_files_and_the_round_logs(self):
+        # (files the other added rules hold to less, or not at all: ADDED_WORKSHOP_RULES, ADDED_EXEMPT)
+        samples = public_scan.LESS_HELD_SAMPLES
+        path_rules = public_scan.Scanner(public_scan.RULES, []).path_rules
+        workshop = [rx for rid, rx, _ in path_rules if rid.startswith('workshop.')]
+        self.assertEqual(sum(1 for name in samples if public_scan.ADDED_EXEMPT.search(name)), 2)
+        self.assertEqual(sum(1 for name in samples if any(rx.search(name) for rx in workshop)), 4)
+        for name in samples:
+            self.write(name, f'a line\nlane a {self.DOT} lane b\n')
+        want = sorted(f'{name}:2' for name in samples)
+        self.assertEqual(self.found(), want)
+        self.commit('a lane')
+        self.assertEqual(self.found(), want)
+        self.write('a/new/' + samples[1], f'{self.DOT}\n')   # (and one that is new, not committed)
+        self.assertEqual(self.found(), sorted(want + [f'a/new/{samples[1]}:1']))
+
+    def test_no_allow_line_drops_it(self):
+        self.write('tools/checks/ab_inputs/x.txt', f'{self.DOT}\n')
+        self.assertEqual(self.found([('*', '*', 'ok', 'everything'), ('*', self.RULE, 'ok', 'by name')]),
+                         ['tools/checks/ab_inputs/x.txt:1'])
+
+    def test_only_that_character(self):
+        # (bytes of it inside other characters; its look-alikes; its escapes, which are how a source names it)
+        self.write('docs/other.md', '10 \u00f7 2\n\u30b7\n\u2022 \u2219 \u22c5 \u30fb\n\\u00b7 &middot; \\xc2\\xb7 U+00B7\n')
+        with open(os.path.join(self.repo, 'docs', 'latin1.txt'), 'wb') as f:
+            f.write(b'caf\xe9 \xb7\n')   # (not UTF-8: the byte alone is not taken for the character)
+        self.assertEqual(self.found(), [])
+
+    def test_a_line_that_looks_like_a_diff_header(self):
+        self.write('docs/clean.md', f'one\ntwo\nthree\n++ /dev/null\n++ b/other.md\nfive {self.DOT}\n')
+        self.assertEqual(self.found(), ['docs/clean.md:6'])
+
+    def test_the_other_modes_do_not_hold_it(self):
+        s = public_scan.Scanner(public_scan.RULES, [])
+        public_scan.scan_tree(s, self.repo, 'HEAD')   # (the base, whose docs/old.md has the character)
+        self.assertNotIn(self.RULE, s.findings)
+        s.scan_text(f'a message {self.DOT}'.encode('utf-8'), None, 'commit')
+        self.assertNotIn(self.RULE, s.findings)
+
+    def test_the_paths_step(self):
+        """As lanecheck runs it (--added BASE --redact): exit 0 and no fail line without an added line, exit 1 with one,
+        the line named by file and line and the rule, the character itself never printed."""
+        clean = self.run_scan('--added', self.base, '--examples', '20', '--redact')
+        self.assertEqual((clean.returncode, [line for line in clean.stdout.splitlines() if ' fail ' in line]), (0, []))
+        self.write('docs/clean.md', f'one\ntwo\nthree\n  score {self.DOT} goals\n')
+        for redact in (['--redact'], []):
+            seeded = self.run_scan('--added', self.base, '--examples', '20', *redact)
+            self.assertEqual(seeded.returncode, 1)
+            self.assertIn(f'      fail docs/clean.md:4  [{self.RULE}, column 9]\n', seeded.stdout)
+            self.assertIn('public_scan: 1 failing, 0 open', seeded.stdout)
+            self.assertNotIn(self.DOT, seeded.stdout + seeded.stderr)
 
 
 if __name__ == '__main__':

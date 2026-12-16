@@ -87,7 +87,8 @@ is its workspace's one step, `games/bmx/workspace/recomp/recompile.py` from its 
 `NO_GAME_DATA=1 platform/mac/make-app.sh` (`make-windows.ps1 -NoGameData`) builds an app with no game data: it sets each game up
 from the player's disc at first start (`collection/game_setup.cpp`, the search for every game's discs in a
 folder `disc_finder.cpp`; from a terminal `--setup FOLDER|IMAGE`,
-`--check-games [--full]`, `--remove-game ID`).
+`--check-games [--full]`, `--remove-game ID`; RecompLauncher's setup step, `--setup --ai=IMAGE ...`:
+`collection/recomplauncher.h`).
 
 Build the runner in your worktree (the first configure needs the fetched deps; later ones reuse
 `FETCHCONTENT_SOURCE_DIR_*` from an earlier build dir, so no network):

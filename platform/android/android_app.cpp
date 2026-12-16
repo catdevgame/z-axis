@@ -399,6 +399,26 @@ namespace zx_android
         return folder.string();
     }
 
+    // GameActivity.openedByRecompLauncher.
+    bool openedByRecompLauncher()
+    {
+        JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+        jobject activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
+        if (!activity)
+            return false;
+        jclass type = env->GetObjectClass(activity);
+        jmethodID opened = env->GetMethodID(type, "openedByRecompLauncher", "()Z");
+        const bool yes = opened && env->CallBooleanMethod(activity, opened) == JNI_TRUE && !env->ExceptionCheck();
+        if (env->ExceptionCheck())
+        {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(type);
+        env->DeleteLocalRef(activity);
+        return yes;
+    }
+
     void prepareApp(int &argc, char **&argv)
     {
         const char *folder = SDL_GetAndroidExternalStoragePath();
@@ -414,6 +434,8 @@ namespace zx_android
             setenv("ZX_GAME_CODE_DIR", code.c_str(), 1);
         if (const std::string tools = gameCodeTools(); !tools.empty())
             setenv("ZX_GAME_CODE_TOOLS", tools.c_str(), 1);
+        if (openedByRecompLauncher())
+            setenv("RECOMPLAUNCHER", "1", 1); // (as it is set on Mac and Windows)
         // Developer switches, one NAME=value a line (the Activity takes no
         // environment): ZX_PERF_LOG, ZX_PAD_SCRIPT and the like.
         std::ifstream env(files + "/zx-env.txt");

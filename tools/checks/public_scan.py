@@ -9,12 +9,15 @@ What it looks for (each finding has a rule id; `--list-rules` prints them all):
   workshop.*  the workshop's own files (agent rules, lane logs, briefs, merge and remote scripts, status pages);
   private.*   whatever a --rules file adds: the machine, host, domain and device names, private-use work. Those
               names are themselves private, so they are never written here: the workshop keeps its rules file.
+  text.*      a character no line added to the tree may hold: the middle dot (U+00B7). --added alone holds it.
 
 Modes:
   --tree [REV]      the files of REV (default HEAD; gitlinks skipped), read from git, so CI sees what a push sends;
   --history         every blob reachable from any ref, plus every commit's message and author and committer;
   --added BASE      the lines added since BASE in the working tree (and new files): the home, scratch, machine and
-                    secret rules only, a workshop file the path rules only (lanecheck's paths step).
+                    secret rules only, a workshop file the path rules only (lanecheck's paths step); and the
+                    text.* rules in every file it reads, the workshop's and the round logs too, whatever the allow
+                    file says.
 
 An allow file (--allow, default public_scan_allow.tsv beside this script) lists decisions by path glob:
   GLOB <TAB> RULE (an id, a prefix such as disc.*, or *) <TAB> ok|open <TAB> why
@@ -34,7 +37,8 @@ from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# (id, scope, regex, why). scope: path (the file's path), content (its text), message (commit text and idents).
+# (id, scope, regex, why). scope: path (the file's path), content (its text), message (commit text and idents), added
+# (a line --added reads: no other mode holds it, a tree's and a history's verdict being about what may be public).
 # Content and message rules share their regexes; a content rule applies to messages too unless its id says .content.
 RULES = [
     # Discs and what is made from them.
@@ -95,6 +99,9 @@ RULES = [
      'status): the public repository has none of it, so a public file states the fact itself or names a work database note'),
     ('workshop.ops', 'path', r'^(tooling/)?(merge|remote|status|log)/|^workshop/|(^|/)dm2/log/', 'the workshop\'s merge, '
      'remote, status or log files (workshop/ since the tooling was folded in)'),
+    # What no added line may hold. The regex is the character's UTF-8 bytes, which are no part of any other character.
+    ('text.middle-dot', 'added', r'\xc2\xb7',
+     'the middle dot character (U+00B7) in a line the lane adds: write a hyphen, a comma or a pipe instead'),
 ]
 
 TEXT_LIMIT = 8 << 20          # a text file larger than this is scanned in its first 8 MB only
@@ -148,6 +155,7 @@ class Scanner:
         content = [(rid, rx) for rid, scope, rx, why in rules if scope == 'content' and rx]
         # One search per rule (each keeps its own literal-prefix speed-up; a joined alternation loses it), first hit only.
         self.content = [(rid, re.compile(rx.encode(), re.M)) for rid, rx in content]
+        self.added = [(rid, re.compile(rx.encode())) for rid, scope, rx, why in rules if scope == 'added']
         self.why = {rid: why for rid, _, _, why in rules}
         self.findings = defaultdict(list)   # rule -> [(where, snippet, status)]
 
@@ -182,10 +190,24 @@ class Scanner:
             text = m.group(0).decode('latin-1').strip()
             self.add(rid, f'{where}:{line}', path, text[:60])
 
+    def scan_added_line(self, text, where):
+        """The added rules over one added line (bytes). No allow line drops a finding: no file may hold what they
+        name. The snippet is the rule and the column (in characters, from 1), never the matched text, so --redact
+        keeps it and the paths step's output says what is wrong with the line."""
+        for rid, rx in self.added:
+            m = rx.search(text)
+            if m:
+                column = len(text[:m.start()].decode('utf-8', 'replace')) + 1
+                self.add(rid, where, None, f'{rid}, column {column}')
+
 
 # --added: the rules a changed line is held to (lanecheck's paths step). A workshop file (workshop.*) is held to the
 # path rules alone: its scripts name the workshop's machines and options by design (rcheck's worker options), never a home
 # folder or a scratch path. The files that define the workshop's names, and the old round logs, are not held.
+# The added rules (text.*) are held in every one of them: scan_added_line.
+# LESS_HELD_SAMPLES: one file of each such kind (the agents' rules, a round log, the workshop's names, a workshop
+# script), for the tests (checks_test.py), which may not name the workshop's folders themselves (workshop.ref).
+LESS_HELD_SAMPLES = ('CLAUDE.md', 'workshop/log/round.md', 'workshop/merge/paths.env', 'workshop/merge/step.sh')
 ADDED_RULES = ('personal.home', 'personal.drive', 'personal.email', 'personal.lan', 'personal.adb', 'secret.', 'private.', 'workshop.ref')
 ADDED_WORKSHOP_RULES = ('personal.home', 'secret.', 'private.scratch', 'private.user', 'private.device')
 ADDED_EXEMPT = re.compile(r'^(tooling/|workshop/)?(merge/paths\.env|merge/public_scan_private\.tsv|log/)|(^|/)dm2/log/')
@@ -193,22 +215,27 @@ ADDED_EXEMPT = re.compile(r'^(tooling/|workshop/)?(merge/paths\.env|merge/public
 
 def scan_added(scanner, repo, base, prefix=''):
     """The lines added since BASE (the working tree against BASE, and new files not ignored) held to ADDED_RULES;
-    PREFIX goes before each path (tooling/ for the tooling's repository). Returns the number of files read."""
+    and, in every file, to the added rules; PREFIX goes before each path (tooling/ for the tooling's repository).
+    Returns the number of files read."""
     workshop = [rx for rid, rx, _ in scanner.path_rules if rid.startswith('workshop.')]
     added = defaultdict(list)   # path -> [(line, text)]
     path = None
     lineno = 0
     link = False
-    for line in git(repo, 'diff', '-U0', '--no-color', '--no-ext-diff', '--ignore-submodules=all', base, '--',
+    header = False   # between a file's "diff --git" and its first hunk: only there is "+++ " the file's name
+    # (-M: a file the lane moves is not a file of added lines, whatever the machine's diff.renames says)
+    for line in git(repo, 'diff', '-U0', '-M', '--no-color', '--no-ext-diff', '--ignore-submodules=all', base, '--',
                     text=False).split(b'\n'):
         if line.startswith(b'diff --git '):
             link = False
-        elif line.startswith((b'new file mode 120000', b'new mode 120000')):
+            header = True
+        elif header and line.startswith((b'new file mode 120000', b'new mode 120000')):
             link = True   # (a symbolic link's target, such as a data link setup.sh made where a file was: no text)
-        elif line.startswith(b'+++ '):
+        elif header and line.startswith(b'+++ '):
             name = line[4:].decode('utf-8', 'replace')
             path = None if name == '/dev/null' or link else name[2:] if name.startswith('b/') else name
         elif line.startswith(b'@@ '):
+            header = False
             m = re.match(rb'@@ -\S+ \+(\d+)', line)
             lineno = int(m.group(1)) if m else 0
         elif line.startswith(b'+') and path is not None:
@@ -224,6 +251,8 @@ def scan_added(scanner, repo, base, prefix=''):
     rules = [(rid, rx) for rid, rx in scanner.content if rid.startswith(ADDED_RULES)]
     for name, lines in added.items():
         path = prefix + name
+        for n, text in lines:
+            scanner.scan_added_line(text, f'{path}:{n}')
         if ADDED_EXEMPT.search(path):
             continue
         held = ADDED_WORKSHOP_RULES if any(rx.search(path) for rx in workshop) else ADDED_RULES
@@ -337,6 +366,8 @@ SELF_TESTS = [
     ('secret.password', 'content', 'push --password "$PW"', False),
     ('secret.password', 'content', 'api_key = ' + '"abcd1234"', True),
     ('secret.password', 'content', 'secret = static_cast<int>(x)', False),
+    ('text.middle-dot', 'added', 'fps \u00b7 ms', True), ('text.middle-dot', 'added', '10 \u00f7 2, \u30b7, \u2022', False),
+    ('text.middle-dot', 'added', 'a hyphen - a pipe | the escape \\u00b7', False),
 ]
 
 
@@ -346,6 +377,8 @@ def self_test(rules):
         s = Scanner(rules, [])
         if scope == 'path':
             s.scan_path(sample, sample)
+        elif scope == 'added':
+            s.scan_added_line(sample.encode('utf-8'), 'x.txt:1')
         else:
             s.scan_text(sample.encode(), 'x.txt', 'x.txt')
         got = rid in s.findings
@@ -369,7 +402,7 @@ def main():
     mode.add_argument('--tree', nargs='?', const='HEAD', metavar='REV', help='scan REV\'s files (default HEAD)')
     mode.add_argument('--history', action='store_true', help='scan every blob, message and ident in the history')
     mode.add_argument('--added', metavar='BASE', help='scan only the lines added since BASE (the working tree and new '
-                      'files): the home, scratch, machine and secret rules (lanecheck\'s paths step)')
+                      'files): the home, scratch, machine and secret rules, and the text rules (lanecheck\'s paths step)')
     ap.add_argument('--prefix', default='', help='--added: put this before each path (tooling/ for the tooling)')
     ap.add_argument('--rules', action='append', default=[], help='extra rules: ID<TAB>path|content<TAB>REGEX<TAB>WHY')
     ap.add_argument('--allow', default=os.path.join(HERE, 'public_scan_allow.tsv'), help='the allow file ("" for none)')
@@ -398,6 +431,7 @@ def main():
         rev = a.tree or 'HEAD'
         scope = f'{scan_tree(scanner, repo, rev)} files at {rev}'
     fails = opens = 0
+    unredacted = {rid for rid, _ in scanner.added}
     print(f'public_scan: {repo}: {scope}')
     for rid in sorted(scanner.findings):
         found = scanner.findings[rid]
@@ -408,12 +442,14 @@ def main():
         print(f'  {rid:20} {nfail:6} fail {nopen:6} open  ({scanner.why.get(rid, "")})')
         shown = sorted(found, key=lambda f: f[2] != 'fail')[:a.examples]
         for where, snippet, status in shown:
-            text = '' if a.redact or not snippet else f'  [{snippet}]'
+            # (an added rule's snippet is its id and the column, not the matched text: scan_added_line)
+            text = f'  [{snippet}]' if snippet and (not a.redact or rid in unredacted) else ''
             print(f'      {status:4} {where}{text}')
     print(f'public_scan: {fails} failing, {opens} open' + (' (--strict: open fails)' if a.strict else ''))
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as f:
-            json.dump({rid: [{'where': w, 'match': '' if a.redact else s, 'status': st} for w, s, st in v]
+            json.dump({rid: [{'where': w, 'match': '' if a.redact and rid not in unredacted else s, 'status': st}
+                             for w, s, st in v]
                        for rid, v in scanner.findings.items()}, f, indent=1)
     return 1 if fails or (a.strict and opens) else 0
 

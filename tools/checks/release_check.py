@@ -23,9 +23,10 @@ What it checks:
   --mac-app: the ad-hoc signature verifies (codesign --verify --deep --strict), no dylib bundled, every Mach-O and
     LSMinimumSystemVersion at macOS 15.0 at most, no quarantine, CFBundleShortVersionString;
   --mac-zip: no AppleDouble files, and unpacked both ways (ditto, as Finder does, and unzip) to an app that passes
-    --mac-app;
+    --mac-app, the tree's recomplauncher.json beside it naming that app;
   --windows-zip: its entries named with "/", one top folder, then unpacked to a folder that passes --windows-dir;
   --windows-dir: one program, a 64-bit Windows GUI .exe with no DLL beside it, its version resource's ProductVersion;
+    the tree's recomplauncher.json beside it naming that program;
   --apk: signed (v2 or later) by the collection's release key alone (RELEASE_APK_CERT), not debuggable nor profileable,
     minSdk 33, versionName, arm64-v8a only with the runner and the game-code tools' libraries, the game-code tools
     with LLVM's licence, under GitHub's 2 GiB a file, no game code linked into the runner (generated or VU1
@@ -40,6 +41,7 @@ and Windows (the Mac's checks need the Mac's tools; the APK's, the SDK's).
 import argparse
 import glob
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -174,6 +176,30 @@ GENERATED = {'mac': [(r'Contents/Info\.plist', 'plist'), (r'Contents/_CodeSignat
 # The Windows README: the tree's template, its @APP_NAME@ (the package's folder) and @APP_VERSION@ filled in, lines
 # CRLF (make-windows.ps1).
 WINDOWS_README = ('README.txt', 'platform/windows/README.txt')
+# What RecompLauncher reads: the tree's file, beside the app in the Mac zip and beside the program on Windows.
+LAUNCHER = 'recomplauncher.json'
+
+
+def launcher_file(c, root, where):
+    """ROOT's recomplauncher.json is the tree's (its line ends aside) and starts a program that is in ROOT."""
+    try:
+        with open(os.path.join(root, LAUNCHER), 'rb') as f:
+            got = f.read()
+    except OSError:
+        c.problem('%s has no %s at its top' % (where, LAUNCHER))
+        return
+    with open(os.path.join(c.tree, LAUNCHER), 'rb') as f:
+        if got.replace(b'\r\n', b'\n') != f.read().replace(b'\r\n', b'\n'):
+            c.problem('%s: %s is not the tree\'s' % (where, LAUNCHER))
+    try:
+        told = json.loads(got)
+        programs = [told[step]['program'] for step in ('start', 'prepare')]
+    except (ValueError, KeyError, TypeError) as e:
+        c.problem('%s: %s cannot be read (%r)' % (where, LAUNCHER, e))
+        return
+    for names in programs:
+        if not any(os.path.exists(os.path.join(root, n)) for n in names):
+            c.problem('%s: %s starts %s, none of them there' % (where, LAUNCHER, ' or '.join(names)))
 # The APK's game-code-tools (third_party/toolchain/stage_game_code_tools.py, read for its lists): sdk/ the tree's
 # module headers and sources, its key.txt their hash; games/<id>/ each game's recompiler config (made from the tree's as
 # staging makes it, with the VU1 chain block of tools/setup/vu1_image.py) and ghidra-functions.csv; toolchain.txt from
@@ -487,6 +513,7 @@ def mac_zip(c, path):
                 c.problem('%s does not unpack (%s) to one app: %s' % (os.path.basename(path), how, (r.stderr or '').strip()[:200]))
                 continue
             mac_app(c, apps[0])
+            launcher_file(c, d, os.path.basename(path))
 
 
 # ---- the Windows zip ------------------------------------------------------------------------------------------------
@@ -533,7 +560,9 @@ def windows_dir(c, root):
     if dlls:
         c.problem('%s carries DLLs: %s' % (where, ' '.join(dlls[:5])))
     c.game_files(names, where)
-    text_files(c, 'windows', names, folder_reader(root), where, c.game_data)
+    if not c.game_data:
+        launcher_file(c, root, where)
+    text_files(c, 'windows', [n for n in names if n != LAUNCHER], folder_reader(root), where, c.game_data)
 
 
 def windows_zip(c, path):

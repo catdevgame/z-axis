@@ -1,5 +1,7 @@
 # Z-Axis Collection
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 Three Z-Axis games in one app for Mac, Windows and Android, on one engine, as source:
 
 | Game | Engine | Its own code |
@@ -29,6 +31,9 @@ apps are not signed by Apple or Microsoft, so each system asks once before the f
 - `Z-Axis-Collection-<version>-<platform>-<arch>.<ext>`, `<version>` as in the release's tag `v<version>`
   (`1.4.0`): `mac-arm64.zip` (the app, zipped), `windows-x64.zip` (one folder with the program) and
   `android-arm64.apk`. A new platform or architecture is a new `<platform>-<arch>`; these keep their names.
+- The Mac and Windows zips have `recomplauncher.json` at their top (beside the app, beside the program): what
+  [RecompLauncher](https://recomplauncher.com) reads to set the games up from your discs and start them. It does
+  nothing else.
 - `SHA256SUMS`: a `<sha256>  <file name>` line for each of them, the APK included, as `shasum -a 256 -c` and
   `sha256sum -c` read it; the release's notes list the same sums.
 - 1.3.1 and before named them `-mac.zip`, `-windows.zip` and `-android.apk`, with no `<arch>`.
@@ -85,7 +90,8 @@ Windows the app then starts again by itself, and the version it replaced is kept
 `.Z-Axis Collection update` folder next to it, on Windows the `update` folder in its folder), so Settings > Roll Back
 Update puts it back, offline. On Android the system asks to install the update and the app closes (open it again);
 Android has no Roll Back Update and is offered no older version, as its installer puts no older version of an app over
-a newer one. None of this touches your settings, saves or set-up games, and without a connection nothing changes.
+a newer one. Started by RecompLauncher the app has neither row: the launcher updates it, and keeps its settings, saves
+and games in the launcher's own folder for it. None of this touches your settings, saves or set-up games, and without a connection nothing changes.
 
 Keys, mouse and gamepads are `docs/CONTROLS.md`; the Settings pages in each game's menus are `docs/SETTINGS.md`; mods,
 texture packs and custom maps are `docs/MODS.md`.

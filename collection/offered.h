@@ -55,6 +55,7 @@ namespace zx::app
         SecondWindow,     // a window of its own beside the game's (the Map Window)
         WindowModes,      // a window and full screen to switch between
         Borderless,       // a borderless window covering the display (macOS, Windows)
+        FrameInterpolation, // pictures between the game's frames: not on Android, whose warp smears the real ones (1.5.0's list, 13)
         // A bottom screen up now: a dual-screen handheld's second display, or
         // the Map Window open on a computer (its painter's pictures,
         // runtime/panel_snapshot.h bottomScreenUp); rows that need it come and

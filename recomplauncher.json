@@ -1,0 +1,229 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Z-Axis Collection",
+  "repo": "catdevgame/z-axis",
+  "inputs": [
+    {
+      "id": "ai",
+      "label": "Aggressive Inline, USA PlayStation 2 disc (SLUS-20327): .iso, .chd, .cso, .zso, or .bin/.cue",
+      "role": "game",
+      "formats": [{ "type": "file", "extensions": ["iso", "chd", "cso", "zso", "cue", "bin", "img"] }],
+      "check": { "ids": ["SLUS-20327"] }
+    },
+    {
+      "id": "dm2",
+      "label": "Dave Mirra Freestyle BMX 2, USA PlayStation 2 disc (SLUS-20159): .iso, .chd, .cso, .zso, or .bin/.cue",
+      "role": "game",
+      "formats": [{ "type": "file", "extensions": ["iso", "chd", "cso", "zso", "cue", "bin", "img"] }],
+      "check": { "ids": ["SLUS-20159"] }
+    },
+    {
+      "id": "bmx",
+      "label": "BMX XXX, USA PlayStation 2 disc (SLUS-20415): .iso, .chd, .cso, .zso, or .bin/.cue",
+      "role": "game",
+      "formats": [{ "type": "file", "extensions": ["iso", "chd", "cso", "zso", "cue", "bin", "img"] }],
+      "check": { "ids": ["SLUS-20415"] }
+    },
+    {
+      "id": "ai-xbox",
+      "label": "Aggressive Inline, USA Xbox disc",
+      "help": "Optional: sharper textures, more detailed skaters, other languages and the Ape.",
+      "role": "dlc",
+      "optional": true,
+      "formats": [{ "type": "file" }]
+    },
+    {
+      "id": "ai-gamecube",
+      "label": "Aggressive Inline, USA GameCube disc (.iso or .rvz)",
+      "help": "Optional: the Estate level.",
+      "role": "dlc",
+      "optional": true,
+      "formats": [{ "type": "file" }]
+    },
+    {
+      "id": "dm2-xbox",
+      "label": "Dave Mirra Freestyle BMX 2, USA Xbox disc",
+      "help": "Optional: the Venice and Greenville levels and sharper textures.",
+      "role": "dlc",
+      "optional": true,
+      "formats": [{ "type": "file" }]
+    },
+    {
+      "id": "bmx-xbox",
+      "label": "BMX XXX, USA Xbox disc",
+      "help": "Optional: sharper textures, more challenges and unused songs.",
+      "role": "dlc",
+      "optional": true,
+      "formats": [{ "type": "file" }]
+    },
+    {
+      "id": "bmx-gamecube",
+      "label": "BMX XXX, USA GameCube disc (.iso or .rvz)",
+      "help": "Optional: the GameCube release's four levels.",
+      "role": "dlc",
+      "optional": true,
+      "formats": [{ "type": "file" }]
+    }
+  ],
+  "games": [
+    {
+      "id": "ai",
+      "name": "Aggressive Inline",
+      "args": ["--game", "ai"],
+      "inputs": ["ai", "ai-xbox", "ai-gamecube"],
+      "saves": ["{data}/games/ai/Saves", "{data}/games/ai/memcards"]
+    },
+    {
+      "id": "dm2",
+      "name": "Dave Mirra Freestyle BMX 2",
+      "args": ["--game", "dm2"],
+      "inputs": ["dm2", "dm2-xbox"],
+      "saves": ["{data}/games/dm2/Saves", "{data}/games/dm2/memcards"]
+    },
+    {
+      "id": "bmx",
+      "name": "BMX XXX",
+      "args": ["--game", "bmx"],
+      "inputs": ["bmx", "bmx-xbox", "bmx-gamecube"],
+      "saves": ["{data}/games/bmx/Saves", "{data}/games/bmx/memcards"]
+    }
+  ],
+  "start": {
+    "program": ["Z-Axis Collection.app", "Z-Axis Collection.exe"]
+  },
+  "prepare": {
+    "program": ["Z-Axis Collection.app", "Z-Axis Collection.exe"],
+    "args": [
+      "--setup",
+      "--ai={input:ai}",
+      "--dm2={input:dm2}",
+      "--bmx={input:bmx}",
+      "--ai-xbox={input:ai-xbox}",
+      "--ai-gamecube={input:ai-gamecube}",
+      "--dm2-xbox={input:dm2-xbox}",
+      "--bmx-xbox={input:bmx-xbox}",
+      "--bmx-gamecube={input:bmx-gamecube}"
+    ],
+    "label": "Checks your disc and copies the game's files from it",
+    "done": ["{data}/setup-done.txt"],
+    "keeps_copy": true
+  },
+  "saves": [
+    "{data}/games/ai/Saves",
+    "{data}/games/ai/memcards",
+    "{data}/games/dm2/Saves",
+    "{data}/games/dm2/memcards",
+    "{data}/games/bmx/Saves",
+    "{data}/games/bmx/memcards"
+  ],
+  "folders": {
+    "game": [{ "path": "{data}/games" }],
+    "logs": [{ "path": "{data}/Logs" }],
+    "mods": [{ "path": "{data}/Mods" }]
+  },
+  "actions": [
+    { "id": "mods", "label": "Open Mods Folder", "help": "Put a mod's folder here, then turn it on in Settings > Mods in the app.", "open": "mods" }
+  ],
+  "config": [
+    { "id": "main", "format": "ini", "file": [{ "path": "{data}/settings.ini" }] }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen", "label": "Full Screen", "group": "Display",
+      "choices": [
+        { "label": "Off", "set": { "display/fullscreen": "false" } },
+        { "label": "On", "set": { "display/fullscreen": "true" } }
+      ],
+      "defaults": { "display/fullscreen": "false" }
+    },
+    {
+      "id": "widescreen", "label": "Widescreen", "group": "Display",
+      "help": "The game draws a wider view. Movies and menus stay 4:3.",
+      "choices": [
+        { "label": "Off (4:3)", "set": { "display/widescreen": "false" } },
+        { "label": "On", "set": { "display/widescreen": "true" } }
+      ],
+      "defaults": { "display/widescreen": "false" }
+    },
+    {
+      "id": "aspect", "label": "Wide Aspect", "group": "Display",
+      "help": "The shape of the wide view.",
+      "when": { "display/widescreen": "true" },
+      "choices": [
+        { "label": "16:9", "set": { "display/aspect": "16:9" } },
+        { "label": "16:10", "set": { "display/aspect": "16:10" } },
+        { "label": "21:9", "set": { "display/aspect": "21:9" } },
+        { "label": "32:9", "set": { "display/aspect": "32:9" } },
+        { "label": "Window", "set": { "display/aspect": "window" } }
+      ],
+      "defaults": { "display/aspect": "16:9" }
+    },
+    {
+      "id": "vsync", "label": "VSync", "group": "Display",
+      "help": "Off lowers latency but may tear.",
+      "choices": [
+        { "label": "On", "set": { "display/vsync": "true" } },
+        { "label": "Off", "set": { "display/vsync": "false" } }
+      ],
+      "defaults": { "display/vsync": "true" }
+    },
+    {
+      "id": "vrr", "label": "Variable Refresh", "group": "Display",
+      "help": "For G-Sync and FreeSync displays.",
+      "choices": [
+        { "label": "Off", "set": { "display/variable_refresh": "false" } },
+        { "label": "On", "set": { "display/variable_refresh": "true" } }
+      ],
+      "defaults": { "display/variable_refresh": "false" }
+    },
+    {
+      "id": "fps", "label": "Show Frame Rate", "group": "Display",
+      "choices": [
+        { "label": "Off", "set": { "display/show_fps": "false" } },
+        { "label": "On", "set": { "display/show_fps": "true" } }
+      ],
+      "defaults": { "display/show_fps": "false" }
+    },
+    {
+      "id": "resolution", "label": "Resolution", "group": "Graphics",
+      "help": "What the game draws at, in times the PlayStation 2's own.",
+      "choices": [
+        { "label": "Native", "set": { "graphics/internal_resolution": "1" } },
+        { "label": "2x", "set": { "graphics/internal_resolution": "2" } },
+        { "label": "3x", "set": { "graphics/internal_resolution": "3" } },
+        { "label": "4x", "set": { "graphics/internal_resolution": "4" } }
+      ],
+      "defaults": { "graphics/internal_resolution": "3" }
+    },
+    {
+      "id": "aa", "label": "Anti-Aliasing", "group": "Graphics",
+      "help": "Smooths jagged edges.",
+      "choices": [
+        { "label": "Off", "set": { "graphics/anti_aliasing": "off" } },
+        { "label": "FXAA", "set": { "graphics/anti_aliasing": "fxaa" } }
+      ],
+      "defaults": { "graphics/anti_aliasing": "fxaa" }
+    },
+    {
+      "id": "filtering", "label": "Texture Filtering", "group": "Graphics",
+      "help": "Sharper ground at an angle.",
+      "choices": [
+        { "label": "Off", "set": { "graphics/texture_filtering": "off" } },
+        { "label": "2x", "set": { "graphics/texture_filtering": "2x" } },
+        { "label": "4x", "set": { "graphics/texture_filtering": "4x" } },
+        { "label": "8x", "set": { "graphics/texture_filtering": "8x" } },
+        { "label": "16x", "set": { "graphics/texture_filtering": "16x" } }
+      ],
+      "defaults": { "graphics/texture_filtering": "16x" }
+    },
+    {
+      "id": "volume", "label": "Volume", "group": "Sound",
+      "slider": { "key": "audio/volume", "min": 0, "max": 100, "step": 5, "format": "%g" },
+      "defaults": { "audio/volume": "100" }
+    }
+  ],
+  "system": {
+    "macos": { "version": "15" }
+  }
+}

@@ -872,7 +872,11 @@ if [[ -n $PUBLIC ]]; then
   # (named as the release's asset is, README.md "The release's files": <name>-<version>-<platform>-<arch>.<ext>)
   ZIP=$DIST/${APP_NAME// /-}-$APP_VERSION-mac-arm64.zip
   rm -f $ZIP
-  ditto -c -k --keepParent --norsrc --noextattr --noacl $APP $ZIP || die "could not zip $APP"
+  # (recomplauncher.json beside the app, where RecompLauncher reads it: both from one folder, so the zip has no other top)
+  ZIP_TOP=$(mktemp -d $DIST/.zip.XXXXXX)
+  ditto $APP $ZIP_TOP/${APP:t} && cp $ZAXIS_TREE/recomplauncher.json $ZIP_TOP/ \
+    && ditto -c -k --norsrc --noextattr --noacl $ZIP_TOP $ZIP || { rm -rf $ZIP_TOP; die "could not zip $APP"; }
+  rm -rf $ZIP_TOP
   python3 -I $HERE/tools/checks/release_check.py --mac-zip $ZIP --version $APP_VERSION --tree $ZAXIS_TREE \
     $CHECK_PATHS | sed 's/^/[make-app] /' \
     || die "release-check refuses $ZIP (above)"

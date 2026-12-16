@@ -35,6 +35,7 @@ void register_session_tests();
 void register_game_module_tests();
 void register_collection_tests();
 void register_updater_tests();
+void register_recomplauncher_tests();
 void register_front_end_tests();
 void register_game_setup_tests();
 void register_gs_quality_tests();
@@ -105,6 +106,7 @@ int main()
     register_game_module_tests();
     register_collection_tests();
     register_updater_tests();
+    register_recomplauncher_tests();
     register_front_end_tests();
     register_game_setup_tests();
     register_gs_quality_tests();

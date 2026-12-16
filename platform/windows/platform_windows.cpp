@@ -603,6 +603,25 @@ namespace zx_app::platform
         }
     }
 
+    std::vector<std::string> utf8Arguments(int argc, char *argv[])
+    {
+        int count = 0;
+        wchar_t **words = CommandLineToArgvW(GetCommandLineW(), &count);
+        if (!words)
+            return std::vector<std::string>(argv, argv + argc);
+        std::vector<std::string> out;
+        for (int i = 0; i < count; ++i)
+        {
+            const int length = static_cast<int>(wcslen(words[i]));
+            const int bytes = WideCharToMultiByte(CP_UTF8, 0, words[i], length, nullptr, 0, nullptr, nullptr);
+            std::string text(static_cast<size_t>(bytes), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, words[i], length, text.data(), bytes, nullptr, nullptr);
+            out.push_back(std::move(text));
+        }
+        LocalFree(words);
+        return out;
+    }
+
     zx::collection::UpdatePlatform updatePlatform(const char *argv0)
     {
         (void)argv0;

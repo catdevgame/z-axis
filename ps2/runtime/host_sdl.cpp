@@ -142,6 +142,7 @@ namespace
         bool headless = false;
         SDL_Window *window = nullptr;
         SDL_GPUDevice *gpu = nullptr;
+        bool gpuClipDistance = true; // createGpuDevice's
         SDL_GPUTextureFormat swapFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
         SDL_AudioDeviceID audio = 0;
         std::atomic<bool> quit{false};
@@ -996,9 +997,9 @@ namespace
             std::fprintf(stderr, "[host] cannot create the window: %s\n", SDL_GetError());
             return false;
         }
-        h.gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_MSL |
-                                        SDL_GPU_SHADERFORMAT_METALLIB,
-                                    false, nullptr);
+        h.gpu = ps2_host::createGpuDevice(SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL |
+                                              SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB,
+                                          false, h.gpuClipDistance);
         if (!h.gpu || !SDL_ClaimWindowForGPUDevice(h.gpu, h.window))
         {
             std::fprintf(stderr, "[host] no GPU device for the window: %s\n", SDL_GetError());
@@ -2281,6 +2282,50 @@ namespace ps2_host
     SDL_Window *sdlWindow()
     {
         return host().window;
+    }
+
+    SDL_GPUDevice *createGpuDevice(SDL_GPUShaderFormat formats, bool debug, bool &clipDistance)
+    {
+        clipDistance = true;
+        if (SDL_GPUDevice *device = SDL_CreateGPUDevice(formats, debug, nullptr))
+            return device;
+        if (!(formats & SDL_GPU_SHADERFORMAT_SPIRV))
+            return nullptr;
+        // Vulkan: SDL asks every GPU for shaderClipDistance unless told not to, and makes no device on one
+        // without it. The same device again, without that one feature (the error stays the first try's
+        // when this one fails too).
+        const std::string firstError = SDL_GetError();
+        const SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_PRIVATE_BOOLEAN,
+                               (formats & SDL_GPU_SHADERFORMAT_PRIVATE) != 0);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
+                               (formats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN,
+                               (formats & SDL_GPU_SHADERFORMAT_DXIL) != 0);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
+                               (formats & SDL_GPU_SHADERFORMAT_MSL) != 0);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_METALLIB_BOOLEAN,
+                               (formats & SDL_GPU_SHADERFORMAT_METALLIB) != 0);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+        SDL_GPUDevice *device = SDL_CreateGPUDeviceWithProperties(props);
+        SDL_DestroyProperties(props);
+        if (!device)
+        {
+            std::fprintf(stderr, "[host] no GPU device without clip distances either: %s\n", SDL_GetError());
+            SDL_SetError("%s", firstError.c_str());
+            return nullptr;
+        }
+        clipDistance = false;
+        std::fprintf(stderr, "[host] the GPU has no clip distances (%s): its device is made without them\n",
+                     SDL_GetGPUDeviceDriver(device));
+        return device;
+    }
+
+    bool gpuClipDistance()
+    {
+        return host().gpuClipDistance;
     }
 
     SDL_GPUDevice *gpuDevice()

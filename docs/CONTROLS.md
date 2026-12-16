@@ -116,8 +116,7 @@ Leaving puts the game back as it was (from the pause menu: back to it; from the 
 The camera stays within 40 units of where it started. The grid stays on from one photo mode to the next, as the
 filter does; with the letterbox it marks the thirds between the bars.
 
-On Android the help and the grid do not show: the app has no overlay for notices yet (it comes in 1.4). The
-controls work the same.
+On Android the help and the grid show as on a Mac or Windows, and the controls work the same.
 
 Window keys (not game buttons): Alt+Enter toggles full screen everywhere, F11 too on Windows (Cmd+Ctrl+F and Cmd+F are
 the macOS menu shortcuts); Cmd+, opens the settings on macOS (on Windows: Settings... in the window's system menu,

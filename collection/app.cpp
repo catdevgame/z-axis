@@ -34,6 +34,7 @@
 #include "collection/save_profiles.h"
 #include "collection/practice.h"
 #include "collection/updater.h"
+#include "collection/recomplauncher.h"
 #include "game_overrides.h"
 #include "dm2/overrides/dave_mirra.h"
 #include "collection/panel.h"
@@ -201,8 +202,9 @@ namespace zx_app
         bool g_firstPictureLogged = false;
         const GameProfile *g_game = &kGamesInOrder[0];
 
-        // Portable mode's support folder (applyPortableMode), "" when not
-        // portable: ZX_APP_SUPPORT_DIR unless the environment sets it.
+        // Portable mode's support folder, or the one RecompLauncher gave
+        // (applyPortableMode), "" when neither: ZX_APP_SUPPORT_DIR unless
+        // the environment sets it.
         std::string g_portableSupportDir;
 
         // The app's own lookups: the environment, portable mode's support
@@ -812,12 +814,15 @@ namespace zx_app
         // Frame Interpolation: the setting, or ZX_INTERPOLATION=on|off over it,
         // and only with Variable Refresh off (variable refresh wins:
         // gs_interpolate::interpolates; the renderer then keeps no frames for
-        // it); the platform told when it changes (Android's refresh rate).
+        // it), and not on Android (Need::FrameInterpolation: a settings.ini
+        // that has it on keeps it, unused); the platform told when it changes
+        // (Android's refresh rate).
         void applyFrameInterpolation(AppState &state)
         {
             static const char *const env = std::getenv("ZX_INTERPOLATION");
             const bool asked = env && env[0] ? (std::strcmp(env, "on") == 0 || std::strcmp(env, "1") == 0)
-                                             : state.settings.frameInterpolation;
+                                             : state.settings.frameInterpolation &&
+                                                   offered(Need::FrameInterpolation, platformInstalled());
             const bool on = asked && !ps2_host::variableRefresh();
             zx::gs_interpolate::setEnabled(on);
             if (!state.frameInterpolationApplied || *state.frameInterpolationApplied != on)
@@ -1267,15 +1272,8 @@ namespace zx_app
 
         zx::settings::Setting frameInterpolationSetting(AppState &state)
         {
-#if defined(__ANDROID__)
-            // (the screen at 120 Hz while it is on: platform::frameInterpolationChanged; with Variable Refresh on it
-            // is off: applyFrameInterpolation)
-            const char *help = "Smoother motion at 120 Hz where it can. Not with Variable Refresh.";
-#else
-            const char *help = "Smoother motion above 60 Hz. Not with Variable Refresh.";
-#endif
             return toggleSetting(state, "display.frame_interpolation", "Frame Interpolation", &Settings::frameInterpolation,
-                                 help);
+                                 "Smoother motion above 60 Hz. Not with Variable Refresh.");
         }
 
         zx::settings::Setting showFpsSetting(AppState &state)
@@ -1459,9 +1457,12 @@ namespace zx_app
             std::vector<zx::collection::SettingsRow> rows;
             if (offered(Need::WindowModes, platform))
                 rows.push_back(menuRowOf(windowModeSetting(state)));
+            for (const zx::settings::Setting &setting : {scalingSetting(state), vsyncSetting(state), variableRefreshSetting(state)})
+                rows.push_back(menuRowOf(setting));
+            if (offered(Need::FrameInterpolation, platform))
+                rows.push_back(menuRowOf(frameInterpolationSetting(state)));
             for (const zx::settings::Setting &setting :
-                 {scalingSetting(state), vsyncSetting(state), variableRefreshSetting(state), frameInterpolationSetting(state),
-                  showFpsSetting(state), pauseInBackgroundSetting(state), volumeSetting(state), muteInBackgroundSetting(state),
+                 {showFpsSetting(state), pauseInBackgroundSetting(state), volumeSetting(state), muteInBackgroundSetting(state),
                   introMovieSetting(state), menuMusicSetting(state)})
                 rows.push_back(menuRowOf(setting));
             if (offered(Need::SecondWindow, platform))
@@ -1658,7 +1659,8 @@ namespace zx_app
             zx::session::addSetting(scalingSetting(state));
             zx::session::addSetting(vsyncSetting(state));
             zx::session::addSetting(variableRefreshSetting(state));
-            zx::session::addSetting(frameInterpolationSetting(state));
+            if (offered(Need::FrameInterpolation, installed))
+                zx::session::addSetting(frameInterpolationSetting(state));
             zx::session::addSetting(showFpsSetting(state));
             zx::session::addSetting(pauseInBackgroundSetting(state));
             if (offered(Need::SecondWindow, installed))
@@ -2101,10 +2103,17 @@ namespace zx_app
         // Portable mode: a portable.txt next to the app keeps settings,
         // saves, mods, logs and screenshots in "<app> Data" beside it
         // instead of the user's folders (unless ZX_APP_SUPPORT_DIR says).
+        // Under RecompLauncher they are kept in the folder it gives, whatever
+        // portable.txt says (collection/recomplauncher.h).
         void applyPortableMode(const char *argv0)
         {
             if (envSet("ZX_APP_SUPPORT_DIR"))
                 return;
+            if (const std::string data = recompLauncherData(getEnv); !data.empty())
+            {
+                g_portableSupportDir = data;
+                return;
+            }
             const std::filesystem::path folder = appFolder(argv0);
             std::error_code ec;
             if (!folder.empty() && std::filesystem::is_regular_file(folder / "portable.txt", ec))
@@ -5315,9 +5324,12 @@ namespace zx_app
 
         // The app's own update (collection/updater.h): this platform's way, the
         // source ZX_UPDATE_SOURCE gives (else the latest release's files).
+        // None under RecompLauncher, which installs every release itself.
         zx::collection::Updater &appUpdater()
         {
-            static zx::collection::Updater updater(platform::updatePlatform(g_argv0), appVersion(),
+            static zx::collection::Updater updater(startedByRecompLauncher(getEnv) ? zx::collection::UpdatePlatform{}
+                                                                                   : platform::updatePlatform(g_argv0),
+                                                   appVersion(),
                                                    getEnv("ZX_UPDATE_SOURCE") ? getEnv("ZX_UPDATE_SOURCE") : "");
             return updater;
         }
@@ -5381,7 +5393,19 @@ namespace zx_app
             }
             {
                 // Settings > Check for Updates and Roll Back Update, the last
-                // rows: the app's own update (collection/updater.h).
+                // rows: the app's own update (collection/updater.h). Under
+                // RecompLauncher one row in their place says who updates it.
+                const bool launcher = startedByRecompLauncher(getEnv);
+                if (launcher)
+                {
+                    col::SettingsRow updates;
+                    updates.kind = col::SettingsRow::Action;
+                    updates.label = "Updates";
+                    updates.help = "RecompLauncher keeps the app up to date.";
+                    updates.summary = []() { return std::string("RecompLauncher"); };
+                    updates.activate = []() { return col::MenuAction{}; };
+                    menu.rows.push_back(std::move(updates));
+                }
                 col::SettingsRow check;
                 check.kind = col::SettingsRow::Action;
                 check.label = "Check for Updates";
@@ -5392,7 +5416,8 @@ namespace zx_app
                     appUpdater().activate();
                     return col::MenuAction{};
                 };
-                menu.rows.push_back(std::move(check));
+                if (!launcher)
+                    menu.rows.push_back(std::move(check));
                 col::SettingsRow rollBack;
                 rollBack.kind = col::SettingsRow::Action;
                 rollBack.label = "Roll Back Update";
@@ -5411,7 +5436,8 @@ namespace zx_app
                     appUpdater().rollBack();
                     return col::MenuAction{};
                 };
-                menu.rows.push_back(std::move(rollBack));
+                if (!launcher)
+                    menu.rows.push_back(std::move(rollBack));
             }
             menu.page = col::pageLayout(MenuScreen::kWidth, MenuScreen::kHeight, menu.rows.size());
             refreshMods(menu, state, collection);
@@ -6699,9 +6725,139 @@ namespace zx_app
             return 0;
         }
 
+        // RecompLauncher's setup step (collection/recomplauncher.h): the
+        // discs picked in its rows checked first (a wrong one named, nothing
+        // started), then each game set up from them, and the games set up
+        // before brought up to date (their code and extras, as the menu does
+        // after an update; their discs are not needed for it). One whose disc
+        // is gone since is set up already, so it is only passed over.
+        int launcherSetup(const std::vector<LauncherPick> &picks)
+        {
+            std::error_code ec;
+            const std::filesystem::path mark = g_supportRoot / kLauncherSetupMark;
+            std::filesystem::remove(mark, ec);
+            const std::unique_ptr<GameCodeStep> code = appGameCodeStep();
+            const auto statusOf = [&code](size_t i)
+            {
+                return checkInstalled(gameFolder(kGamesInOrder[i]), setupGame(kGamesInOrder[i]), false, code.get()).status;
+            };
+            // Every end: the mark written while a game is ready to play (a
+            // wrong disc for another takes nothing from it).
+            const auto finish = [&](int status)
+            {
+                for (size_t i = 0; i < kGameCount; ++i)
+                    if (const InstalledCheck::Status s = statusOf(i); s == InstalledCheck::Status::Ok || s == InstalledCheck::Status::ByHand)
+                    {
+                        if (!writeTextFile(mark, "The games in this folder are set up (RecompLauncher's setup step).\n"))
+                        {
+                            std::cout << "[setup] cannot write in " << utf8Of(g_supportRoot) << std::endl;
+                            return 1;
+                        }
+                        return status;
+                    }
+                return 1;
+            };
+
+            const std::vector<SetupGame> games = setupGames();
+            std::vector<std::filesystem::path> places;
+            for (const LauncherPick &pick : picks)
+            {
+                if (pick.path.empty())
+                    continue;
+                const size_t index = static_cast<size_t>(gameIndexOf(pick.game));
+                const std::filesystem::path path = pathFromUtf8(pick.path);
+                std::string why;
+                if (!std::filesystem::exists(path, ec))
+                {
+                    if (!pick.release.empty() || statusOf(index) != InstalledCheck::Status::NotInstalled)
+                    {
+                        std::cout << "[setup] " << pick.id << ": " << pick.path << " is not there any more, not needed" << std::endl;
+                        continue;
+                    }
+                    why = "The file is not there any more. Choose it again.";
+                }
+                else if (pick.release.empty())
+                {
+                    DiscSource source;
+                    if (source.open(path, &why))
+                    {
+                        const SourceCheck check = checkSource(source, games, static_cast<int>(index));
+                        why = check.status == SourceCheck::Status::Ok ? std::string() : check.message;
+                    }
+                    else if (why.empty())
+                        why = "This is not a disc image the app reads.";
+                }
+                else
+                {
+                    const ex::ExtrasSource checked = ex::checkExtrasSource(pick.path, pick.game, extrasOpener());
+                    if (!checked.disc)
+                        why = checked.message;
+                    else if (pick.release != checked.disc->release)
+                        why = std::string("This is ") + checked.disc->title + ". Choose it in its own row.";
+                }
+                if (!why.empty())
+                {
+                    std::cout << wrongInputLine(pick.id, why) << std::endl;
+                    return finish(1);
+                }
+                places.push_back(path);
+            }
+
+            const DiscSearch search = findDiscs(places, games, extrasOpener());
+            std::vector<size_t> todo;
+            for (size_t i = 0; i < kGameCount; ++i)
+                if (!pendingUpdates({static_cast<int>(i)}).empty() || plannedSetup(search, i).game >= 0)
+                    todo.push_back(i);
+            LauncherProgress lines(todo.size());
+            const SetupProgressFn progress = [&lines](const SetupProgress &p)
+            {
+                if (const std::string line = lines.line(p); !line.empty())
+                    std::cout << line << std::endl;
+                return true;
+            };
+            std::vector<std::string> failed;
+            for (const size_t i : todo)
+            {
+                const GameProfile &game = kGamesInOrder[i];
+                lines.nextGame(col::shortGameName(game.id));
+                std::string why;
+                bool ok = true;
+                for (const UpdateWork &work : pendingUpdates({static_cast<int>(i)}))
+                {
+                    const std::filesystem::path dir = gameFolder(game);
+                    if (work.code)
+                        ok = code->make(setupGame(game), installedDiscFolder(dir), dir, progress, &why);
+                    if (ok && !work.extras.empty())
+                    {
+                        bool made = false;
+                        std::cout << "[setup] " << game.id << " extras: " << remakeExtras(game, {}, progress, made) << std::endl;
+                    }
+                }
+                // (what is left: a game not set up, one whose files are damaged, an extras disc not taken yet)
+                if (const FoundDiscs found = plannedSetup(search, i); found.game >= 0)
+                {
+                    why = setUpFound(found, progress, ok);
+                    std::cout << "[setup] " << game.id << ": " << why << std::endl;
+                }
+                if (!ok)
+                    failed.push_back(game.title + std::string(": ") + why);
+            }
+            if (todo.empty() && picks.empty())
+                std::cout << "[setup] no disc given" << std::endl;
+            const int status = finish(failed.empty() ? 0 : 1);
+            if (status == 0)
+                std::cout << "progress 1 " << (todo.empty() ? "Already built" : "Ready to play") << std::endl;
+            else if (failed.empty())
+                std::cout << "No game is set up. Choose a game's PS2 disc." << std::endl;
+            // (the reason last: the launcher shows the last lines)
+            for (const std::string &line : failed)
+                std::cout << line << std::endl;
+            return status;
+        }
+
         // The setup from the command line, with no window: --setup PATH...
         // (each disc image or folder, or a folder of them, set up for the
-        // game it is), --check-games [--full] (each game's files checked),
+        // game it is; launcherSetup's rows), --check-games [--full] (each game's files checked),
         // --remove-game ID. Its exit status (0: all went well), or -1 when
         // the arguments are none of these.
         int setupCommand(int argc, char *argv[])
@@ -6717,8 +6873,18 @@ namespace zx_app
                 // Games does: each game with a PS2 disc found or set up already,
                 // its extras too.
                 std::vector<std::filesystem::path> places;
-                for (int i = 2; i < argc; ++i)
-                    places.push_back(pathFromUtf8(argv[i]));
+                std::vector<LauncherPick> picks;
+                std::vector<std::string> ids;
+                for (const GameProfile &game : kGamesInOrder)
+                    ids.push_back(game.id);
+                const std::vector<std::string> arguments = platform::utf8Arguments(argc, argv);
+                for (size_t i = 2; i < arguments.size(); ++i)
+                    if (std::optional<LauncherPick> pick = launcherPick(arguments[i], ids))
+                        picks.push_back(std::move(*pick));
+                    else
+                        places.push_back(pathFromUtf8(arguments[i]));
+                if (!picks.empty() || (places.empty() && startedByRecompLauncher(getEnv)))
+                    return launcherSetup(picks);
                 const DiscSearch search = findDiscs(places, setupGames(), extrasOpener());
                 for (const FoundDisc &disc : search.discs)
                     std::cout << "[setup] found " << utf8Of(disc.source) << ": " << disc.message << std::endl;

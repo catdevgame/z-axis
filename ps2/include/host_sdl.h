@@ -13,6 +13,14 @@ namespace ps2_host
     SDL_GPUDevice *gpuDevice();
     SDL_GPUTextureFormat swapchainFormat();
 
+    // A GPU device for shaders in these formats, as SDL_CreateGPUDevice makes
+    // one. clipDistance comes back false where SDL makes none unless told to
+    // do without clip distances (a Vulkan GPU without shaderClipDistance:
+    // ARM's Mali): that device runs no shader that writes one.
+    SDL_GPUDevice *createGpuDevice(SDL_GPUShaderFormat formats, bool debug, bool &clipDistance);
+    // Whether gpuDevice() takes shaders that write a clip distance.
+    bool gpuClipDistance();
+
     // Other users of gpuDevice() (the GPU GS renderer) release their
     // resources in these hooks, which shutdown() runs before it destroys
     // the device. Any thread.

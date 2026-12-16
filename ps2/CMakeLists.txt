@@ -505,6 +505,7 @@ add_library(zx_runtime STATIC
     ${ZX_ROOT}/collection/playback.cpp
     # Ghost riding: a recording's rider beside the live one (the Recordings page's Ride Against).
     ${ZX_ROOT}/collection/ghost.cpp
+    ${ZX_ROOT}/collection/recomplauncher.cpp
     ${ZX_ROOT}/collection/settings.cpp
     ${ZX_ROOT}/collection/offered.cpp
     ${ZX_ROOT}/collection/refresh_rate.cpp

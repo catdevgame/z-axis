@@ -95,6 +95,11 @@ namespace zx_app::platform
         return false;
     }
 
+    std::vector<std::string> utf8Arguments(int argc, char *argv[])
+    {
+        return std::vector<std::string>(argv, argv + argc);
+    }
+
     zx::collection::UpdatePlatform updatePlatform(const char *argv0)
     {
         (void)argv0;

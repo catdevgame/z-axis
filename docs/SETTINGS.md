@@ -34,9 +34,9 @@ the saves it was recorded with, which stay apart from yours (docs/CONTROLS.md "W
 
 **Display**: Display Mode (window, full screen, and on macOS and Windows borderless; Android is always full screen and
 has no Display Mode row), Scaling (smooth, integer), VSync, Variable Refresh, Frame Interpolation (pictures between
-the game's frames on a display faster than 60 Hz, GPU renderer, off by default; on Android it puts a 120 Hz
-screen at 120 Hz while it is on, the screen otherwise at the game's 60; only with Variable Refresh off: with it on,
-each game frame is shown when it is ready and no picture between is made), Widescreen (drawn only: the game
+the game's frames on a display faster than 60 Hz, GPU renderer, off by default; only with Variable Refresh off: with
+it on, each game frame is shown when it is ready and no picture between is made; not on Android, where the pictures
+between blurred the game's own: no row, and a settings.ini that has it on is not followed), Widescreen (drawn only: the game
 plays as at 4:3, so what only the sides show stays still, as just off a 4:3 screen), Wide Aspect (16:9, 16:10, 21:9,
 32:9, the window's), Show Frame Rate, Pause in Background, Map Window (the bottom screen in a second window; not on
 Android), Always on Top (the Map Window kept above other windows; off by default), Clean Top Screen (only while a

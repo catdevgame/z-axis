@@ -66,7 +66,8 @@ namespace zx_app::platform
 
     // Frame Interpolation (the Display setting) turned on or off. Android: the
     // screen is asked for collection/refresh_rate.h's rate (120 Hz while it is
-    // on, where the screen has 120; the game's 60 otherwise). Elsewhere
+    // on, where the screen has 120; the game's 60 otherwise: always, as the
+    // setting is not offered there, but with ZX_INTERPOLATION=on). Elsewhere
     // nothing: the display keeps the refresh the player gave it.
     void frameInterpolationChanged(bool on);
 
@@ -91,6 +92,10 @@ namespace zx_app::platform
     // False: no picker here takes both (Windows' and Android's pick one or
     // the other: the caller asks which first).
     bool pickFolderOrFile(const std::string &extension, std::function<void(std::vector<std::string>)> picked);
+
+    // The program's arguments in UTF-8, argv[0] first (Windows gives main()
+    // them in the system's code page, where a path can lose its letters).
+    std::vector<std::string> utf8Arguments(int argc, char *argv[]);
 
     // The app's own update (collection/updater.h): how this platform
     // downloads, unpacks, puts a release's package in place and starts the

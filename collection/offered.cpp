@@ -116,7 +116,9 @@ namespace zx::app
             installed.set(Need::SecondWindow, false);
             installed.set(Need::WindowModes, false);
             installed.set(Need::Borderless, false);
+            installed.set(Need::FrameInterpolation, false);
 #else
+            installed.set(Need::FrameInterpolation);
             installed.set(Need::SecondWindow);
             installed.set(Need::WindowModes);
 #if defined(__APPLE__) || defined(_WIN32)

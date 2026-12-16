@@ -600,6 +600,9 @@ struct GSGpuBackend::Impl
     SDL_GPUDevice *dev = nullptr;
     SDL_GPUShaderFormat shaderFormat = SDL_GPU_SHADERFORMAT_INVALID;
     bool ownDevice = false;
+    // The device takes no shader that writes a clip distance (ps2_host::createGpuDevice): the SPIR-V shaders'
+    // GS_PLAIN_VARYINGS copies are used (gs_gpu_shaders.hlsl NVSOut).
+    bool plainVaryings = false;
     bool initTried = false;
     int hostDeviceHook = 0; // ps2_host::addGpuDeviceReleaseHook id
     bool ok = false;
@@ -990,7 +993,8 @@ struct GSGpuBackend::Impl
         return formats;
     }
 
-    // slow / depthOut: the GS_SLOW / GS_DEPTH_OUT variant (gs_fs only).
+    // slow / depthOut: the GS_SLOW / GS_DEPTH_OUT variant (gs_fs only). SPIR-V: with plainVaryings, the
+    // shader's GS_PLAIN_VARYINGS copy where it has one.
     SDL_GPUShader *makeShader(const char *entry, SDL_GPUShaderStage stage, uint32_t samplers, uint32_t uniforms,
                               int slow, int depthOut)
     {
@@ -1023,12 +1027,16 @@ struct GSGpuBackend::Impl
 #if defined(ZX_GS_GPU_SPIRV)
         else if (shaderFormat == SDL_GPU_SHADERFORMAT_SPIRV)
         {
+            const gs_gpu_spirv::Shader *found = nullptr;
             for (const gs_gpu_spirv::Shader &s : gs_gpu_spirv::kShaders)
-                if (std::strcmp(s.entry, entry) == 0 && s.slow == slow && s.depthOut == depthOut)
-                {
-                    info.code = s.code;
-                    info.code_size = s.size;
-                }
+                if (std::strcmp(s.entry, entry) == 0 && s.slow == slow && s.depthOut == depthOut &&
+                    (s.plainVaryings == 0 || plainVaryings) && (!found || s.plainVaryings != 0))
+                    found = &s;
+            if (found)
+            {
+                info.code = found->code;
+                info.code_size = found->size;
+            }
             info.format = SDL_GPU_SHADERFORMAT_SPIRV;
         }
 #endif
@@ -1053,6 +1061,8 @@ struct GSGpuBackend::Impl
             dev = ps2_host::gpuDevice();
             options.readback = dev == nullptr;
         }
+        if (dev && dev == ps2_host::gpuDevice())
+            plainVaryings = !ps2_host::gpuClipDistance();
         if (!dev)
         {
             // SDL_GPU wants the video subsystem even without a window.
@@ -1061,8 +1071,10 @@ struct GSGpuBackend::Impl
                 std::cerr << "[gs-gpu] SDL video: " << SDL_GetError() << std::endl;
                 return;
             }
-            dev = SDL_CreateGPUDevice(builtShaderFormats(), options.debug, nullptr);
+            bool clipDistance = true;
+            dev = ps2_host::createGpuDevice(builtShaderFormats(), options.debug, clipDistance);
             ownDevice = dev != nullptr;
+            plainVaryings = !clipDistance;
         }
         if (!dev)
         {

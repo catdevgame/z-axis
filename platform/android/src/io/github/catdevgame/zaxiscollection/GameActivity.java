@@ -100,6 +100,14 @@ public class GameActivity extends SDLActivity implements DisplayManager.DisplayL
         }
     }
 
+    // From the game's thread, before the app starts (android_app.cpp's
+    // prepareApp): whether RecompLauncher opened the app, which then keeps it
+    // up to date itself (collection/recomplauncher.h).
+    public boolean openedByRecompLauncher() {
+        Intent intent = getIntent();
+        return intent != null && "1".equals(intent.getStringExtra("RECOMPLAUNCHER"));
+    }
+
     private void showPanel() {
         if (mPanel != null || mBrokenLibraries || !mStarted || secondScreenOff()) {
             return;
