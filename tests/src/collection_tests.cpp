@@ -194,8 +194,10 @@ void register_collection_tests()
             shell.input(key("Right"), layout);
             shell.input(key("Right"), layout);
             t.Equals(shell.selection(), 2, "Right on the last stays");
+            t.IsFalse(shell.backLeaves(), "on a card: Back has Quit to go to");
             shell.input(key("Escape"), layout);
             t.Equals(shell.selection(), shell.quitItem(), "Escape: to Quit, not quitting");
+            t.IsTrue(shell.backLeaves(), "on Quit: Android's Back leaves the app as the system does");
             shell.input(key("Right"), layout);
             t.Equals(shell.selection(), shell.quitItem(), "Right on Quit stays");
             shell.input(key("Up"), layout);
@@ -327,6 +329,7 @@ void register_collection_tests()
             shell.input(key("Escape"), layout, r.rows, page);
             t.IsTrue(shell.page() == col::MenuPage::Tiles && shell.selection() == shell.settingsItem(),
                      "Escape closes the page, back on Settings");
+            t.IsTrue(shell.backLeaves(), "and Back there has nothing left to close");
             shell.input(key("Enter"), layout, r.rows, page);
             for (int i = 0; i < 5; ++i)
                 shell.input(key("Down"), layout, r.rows, page);
@@ -1373,6 +1376,33 @@ void register_collection_tests()
             t.Equals(col::buttonHint(col::HintDevice::Nintendo, "Change", "Back"), std::string("B Change   A Back"), "Nintendo");
             t.Equals(col::buttonHint(col::HintDevice::Touch, "Select", "Back"), std::string(), "touch: no hint");
             t.Equals(col::buttonHint(col::HintDevice::PlayStation, nullptr, "Stop"), std::string("Circle Stop"), "back only");
+            {
+                // Stock levels: a heading a group (a game's levels), the help
+                // saying whose level it is and whether it is converted.
+                std::vector<col::MapChoice> stock(3);
+                stock[0].name = "Test Park";
+                stock[0].group = "Your Maps";
+                stock[0].builtFor = "Aggressive Inline";
+                stock[0].playable = true;
+                stock[1].name = "Woodward Camp";
+                stock[1].group = "From Dave Mirra BMX 2";
+                stock[1].builtFor = "Dave Mirra BMX 2";
+                stock[1].playable = stock[1].stock = stock[1].converted = true;
+                stock[2].name = "Movie Lot";
+                stock[2].group = "From Aggressive Inline";
+                stock[2].builtFor = "Aggressive Inline";
+                stock[2].playable = stock[2].stock = true;
+                const std::vector<col::SettingsRow> grouped = col::freeplayMapRows(stock, "Aggressive Inline", "Maps", true);
+                t.Equals(grouped.size(), size_t(7), "the game's heading, then a heading over each group's rows");
+                t.IsTrue(grouped.size() == 7 && grouped[1].kind == col::SettingsRow::Heading && grouped[1].label == "Your Maps" &&
+                             grouped[3].kind == col::SettingsRow::Heading && grouped[3].label == "From Dave Mirra BMX 2" &&
+                             grouped[4].kind == col::SettingsRow::Action && grouped[4].label == "Woodward Camp" &&
+                             grouped[5].label == "From Aggressive Inline" && grouped[6].label == "Movie Lot",
+                         "each group under its heading");
+                t.IsTrue(grouped.size() == 7 && grouped[4].help == "Dave Mirra BMX 2's level, converted when it starts." &&
+                             grouped[6].help == "Aggressive Inline's level, as on its disc.",
+                         "a stock level's help: whose it is, converted or as on its disc");
+            }
             const std::vector<col::SettingsRow> none = col::freeplayMapRows({}, "Aggressive Inline", "Maps", true);
             t.IsTrue(none.size() == 2 && none[1].kind == col::SettingsRow::Note && none[1].label.find("Maps") != std::string::npos,
                      "no maps: a note saying where they go");
@@ -1425,10 +1455,13 @@ void register_collection_tests()
             const col::MenuAction action = shell.input(key("Enter"), players, rows, mapsPage);
             t.IsTrue(action.kind == col::MenuAction::Boot && action.game == 0 && action.map == 7, "Enter on the map: a Boot with it");
             t.IsTrue(shell.boot(action.game, action.map), "booted");
-            t.IsTrue(shell.map() == 7 && shell.page() == col::MenuPage::Tiles, "the map remembered, the page closed");
+            t.IsTrue(shell.map() == 7 && shell.page() == col::MenuPage::FreeplayMap, "the map remembered, the map page kept");
             shell.gameEnded(col::GameEnd::ExitToMenu);
-            t.Equals(shell.selection(), 3, "back on Custom Freeplay after a map");
-            shell.input(key("Enter"), layout);
+            t.IsTrue(shell.selection() == 3 && shell.page() == col::MenuPage::FreeplayMap && shell.pageRow() == 1 &&
+                         shell.freeplayGame() == 0,
+                     "back on the map list after a map, on the row it was started from");
+            shell.input(key("Escape"), players, rows, mapsPage);
+            t.IsTrue(shell.page() == col::MenuPage::FreeplayPlayer, "Escape on the map page: the player page");
             shell.input(key("Escape"), players, {}, playerPage);
             t.IsTrue(shell.page() == col::MenuPage::Tiles && shell.selection() == 3, "Escape on the player page: the tiles");
             shell.setFreeplay(false);

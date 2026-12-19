@@ -1,6 +1,8 @@
 // The converter's textures: fitted to a game's budgets, palettized and
 // written as the games' 8-bit BMPs (ai_level_convert.py's Texture,
 // fit_textures, palettize, bmp8, texture_chunk; dm2_level.py bmp8).
+#include "collection/levels/rounding.h"
+
 #include "converter.h"
 
 #include <algorithm>

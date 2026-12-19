@@ -37,6 +37,10 @@ namespace zx::app::levels
     // q's rotation of v (the engines' and the Python tools' formula, in the
     // same order of operations).
     Vec3 quatRotate(const Quat &q, const Vec3 &v);
+    // A point or a direction mirrored in x; and the turn that does after that
+    // mirroring what q does before it (and back).
+    inline Vec3 mirror(const Vec3 &p) { return {-p[0], p[1], p[2]}; }
+    inline Quat mirrorTurn(const Quat &q) { return {q[0], -q[1], -q[2], q[3]}; }
     Quat quatMultiply(const Quat &a, const Quat &b);
 
     // A TGFP record (8 bytes): flags (the low byte the material, 0x300 three
@@ -53,6 +57,10 @@ namespace zx::app::levels
         static Face make(int material, int a, int b, int c, bool collides, bool twoSided);
     };
 
+    // The MATI's flag that leaves the material out of its object's draw bucket
+    // (engine/zge/render/material.h kMaterialFlagBit39; ZGE2 has none).
+    constexpr uint32_t kMatiDecal = 0x400;
+
     // A TGFM group: the material it draws with, a mode byte and its entries
     // (a vertex index in bits 0-13, kFlipped: the triangle's winding
     // reversed, kNoTriangle: no triangle ends there, a strip's restart).
@@ -60,6 +68,7 @@ namespace zx::app::levels
     {
         static constexpr uint16_t kFlipped = 0x4000;
         static constexpr uint16_t kNoTriangle = 0x8000;
+        static constexpr uint16_t kVertex = 0x3FFF;
         static constexpr size_t kGroupEntries = 60; // the VU1 buffer's
 
         uint8_t submesh = 0;

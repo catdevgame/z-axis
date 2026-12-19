@@ -240,6 +240,12 @@ namespace bmx_xxx::photo
             std::cout << "[bmx-xxx] photo on" << (p.fromKey ? " (key from play)" : " (the pause)") << ": camera 0x"
                       << std::hex << p.camera << std::dec << ", eye " << view.eye.x << " " << view.eye.y << " "
                       << view.eye.z << ", fov " << fov << ", axes within " << apart << " of the game's" << std::endl;
+            // (where the player stands: tools/checks/level_sheets.py's check of a level's start)
+            constexpr uint32_t kRiderPosition = 0x2650u; // Rider's physics position
+            const uint32_t rider = readWord(rdram, sym::bmx::g_riders);
+            float at[3] = {};
+            if (readBytes(rdram, rider + kRiderPosition, at, sizeof(at)))
+                std::cout << "[photo] player one at " << at[0] << " " << at[1] << " " << at[2] << std::endl;
             return true;
         }
 

@@ -108,17 +108,35 @@ namespace zx::gs_interpolate
     // (fractional): between the shown frame (tick a) and the next (tick b), at alpha = (tick - a) / (b - a).
     struct VblankClock
     {
+        static constexpr int64_t kNominalNs = 16683333; // NTSC: 59.94 Hz
+        static constexpr size_t kTimes = 16;
         uint64_t tick = 0;    // the last vblank seen
         int64_t tickNs = 0;   // its host time
-        int64_t periodNs = 16683333; // NTSC: 59.94 Hz
-        // The fractional tick at host time ns.
+        int64_t periodNs = kNominalNs;
+        int64_t times[kTimes]{}; // the host times of the last vblanks (tick t at times[t % kTimes]; 0: not seen)
+        // The fractional tick at host time ns: never past the next vblank, which has not come (on a host too slow
+        // for the game's rate, or in a stall, the game is not there yet).
         double tickAt(int64_t ns) const
         {
-            return static_cast<double>(tick) + static_cast<double>(ns - tickNs) / static_cast<double>(periodNs);
+            const double ahead = static_cast<double>(ns - tickNs) / static_cast<double>(periodNs);
+            return static_cast<double>(tick) + (ahead < 1.0 ? ahead : 1.0);
+        }
+        // The host time of vblank `t`: as seen, for the last kTimes; before them by the period.
+        int64_t timeOf(uint64_t t) const
+        {
+            if (t <= tick && tick - t < kTimes && times[t % kTimes] != 0)
+                return times[t % kTimes];
+            return tickNs - static_cast<int64_t>(tick - t) * periodNs;
+        }
+        // The guest keeps the PS2's rate (within 2 %): not a host too slow for it.
+        bool nominal() const
+        {
+            const int64_t off = periodNs - kNominalNs;
+            return (off < 0 ? -off : off) * 50 < kNominalNs;
         }
     };
-    // EE scheduler, at each vblank (with interpolation on): its host deadline (paced). vblankClock: the last one and the
-    // period between them (a running mean; the PS2's 59.94 Hz until known).
+    // EE scheduler, at each vblank (with interpolation on): its host deadline (paced). vblankClock: the last ones and
+    // the period between them (gs_display_clock.h's VblankPeriod; the PS2's 59.94 Hz until known).
     void noteVblank(uint64_t tick, std::chrono::steady_clock::time_point at);
     VblankClock vblankClock();
     // Whether the window shows pictures between frames: only on a fixed-refresh display faster than the game (its

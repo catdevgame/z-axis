@@ -189,6 +189,11 @@ namespace dave_mirra::exit_menu
     // UILIB.ZAL's MainMenu script with Exit to Collection in the main menu;
     // false (and the text as it was) if the script is not the expected one.
     bool patchMainMenu(std::string &text);
+    // UILIB.ZAL's InGameUI script with a way back in the pause menu: its
+    // Triangle is the menu's first line, Continue, whatever line is chosen
+    // (the game's menu has none). Android's, for its Back key; false (and
+    // the text as it was) if the script is not the expected one.
+    bool patchPauseBack(std::string &text);
 }
 
 namespace dave_mirra::restart

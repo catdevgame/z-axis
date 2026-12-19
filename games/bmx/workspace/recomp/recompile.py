@@ -9,7 +9,8 @@ BMX_RECOMP), as DM2's workspace has it in recomp/:
   export) and ghidra-functions.csv here, namespace bmx, with the ELF's and RECOMP's paths;
 - generated-ns: ps2_recomp's code from config.ns.toml (the collection's, namespace bmx), with the VU0
   upload beside it (vu0_upload.vif and vu0_upload.recomp: the tree's tools/setup/vu0_upload.py, which
-  game.cmake wants made for this very recompile);
+  game.cmake wants made for this very recompile, and which lists both in the folder's .ps2recomp-manifest, so the
+  folder stays what its manifest lists and the app builds key it without reading its 27,000 files);
 - generated-vu1: the VU1 micro memory image (the tree's tools/setup/vu1_image.py), which the build
   makes the VU1 ahead-of-time code from.
 The ELF is ELF, else SLUS_204.15 from the disc image ISO (extracted into RECOMP/../extracted), else the one

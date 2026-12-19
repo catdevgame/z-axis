@@ -596,12 +596,12 @@ static const uint8_t *UploadFrame(PS2Machine *rt, uint32_t &outWidth, uint32_t &
                                                    &usedPreferredDisplaySource,
                                                    &onGpu))
     {
-        // No frame yet: magenta.
+        // No frame yet (a game just started): black, as the game's own first picture.
         for (size_t i = 0; i + 3u < s_uploadBuffer.size(); i += 4u)
         {
-            s_uploadBuffer[i] = 0xFFu;
+            s_uploadBuffer[i] = 0x00u;
             s_uploadBuffer[i + 1u] = 0x00u;
-            s_uploadBuffer[i + 2u] = 0xFFu;
+            s_uploadBuffer[i + 2u] = 0x00u;
             s_uploadBuffer[i + 3u] = 0xFFu;
         }
         outWidth = FB_WIDTH;

@@ -447,6 +447,33 @@ def frontend():
     return s
 
 
+def saves():
+    """frontend()'s OPTIONS tour with the native save (ZX_SAVES unset: games/dm2/host/game_save.cpp). LOAD GAME and
+    SAVE GAME do their work at once on the save file and show no card frame: no SELECT SLOT, no question, no
+    message; the menu is back on its line half a second later. (dm2fault1) The route ran frontend()'s card steps:
+    its presses for the slot and the question loaded three times with nothing saved, its TRIANGLE then left OPTIONS
+    and the rest went to the main menu (COOL STUFF, later ProQuest Woodward): SAVE GAME was never chosen."""
+    s = Script()
+    s.wait(300)                         # (the main menu takes presses a little after it shows)
+    s.presses(*['DOWN'] * MAIN['options'], after=30)
+    s.press('CROSS', after=600)         # OPTIONS, on CONTROLLER 1
+    s.press('CROSS', after=300)         # CONTROLLER 1: the configs and vibration
+    s.presses('RIGHT', 'RIGHT', 'RIGHT', 'RIGHT', 'DOWN', 'RIGHT', 'RIGHT', after=30)
+    s.press('TRIANGLE', after=200)
+    s.presses('DOWN', 'DOWN', after=30)
+    s.press('CROSS', after=300)         # AUDIO
+    s.presses('LEFT', 'LEFT', 'RIGHT', 'RIGHT', 'DOWN', 'LEFT', 'LEFT', 'RIGHT', 'RIGHT', after=30)
+    s.press('TRIANGLE', after=200)
+    s.press('DOWN', after=30)
+    s.press('CROSS', after=300)         # LOAD GAME with nothing saved: OPTIONS again, on LOAD GAME
+    s.press('DOWN', after=30)
+    s.press('CROSS', after=300)         # SAVE GAME: the save file written, OPTIONS again on SAVE GAME
+    s.press('UP', after=30)
+    s.press('CROSS', after=300)         # LOAD GAME: the save read back
+    s.press('TRIANGLE', after=900)      # the main menu (on OPTIONS)
+    return s
+
+
 def cool():
     """COOL STUFF: level records (every level), the movies, credits, replays."""
     s = Script()
@@ -613,7 +640,7 @@ ROUTES['vr-nocard'] = (no_card_boot, 'verdmbx1: a boot with no memory card, the 
 ENVIRONMENT['vr-nocard'] = {'ZX_MC_SLOT1': 'none', 'ZX_MC_SLOT2': 'none'}
 ENVIRONMENT['gs-woodward'] = {'ZX_GS_NULL': None, 'ZX_VU1_SKIP': None}
 ROUTES['frontend'] = (frontend, 'options, controllers, audio, the card: load and save')
-ROUTES['saves'] = (frontend, 'as frontend with the native save (the game\'s save serialisation; `card` runs the card dialogs)')
+ROUTES['saves'] = (saves, 'as frontend with the native save (the game\'s save serialisation; `card` runs the card dialogs)')
 ROUTES['cool'] = (cool, 'cool stuff: records, movies, credits, replays')
 ROUTES['cool-hle'] = (cool, 'as cool with the game\'s own movie player (ZX_MOVIES=hle: its IPU decoding and IOP sound, not the host\'s)')
 ENVIRONMENT['cool-hle'] = {'ZX_MOVIES': 'hle'}

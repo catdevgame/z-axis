@@ -299,6 +299,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
+    m_chargedCycles = 0u;
+    m_chargedLoopCycles = 0u;
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
@@ -583,6 +585,12 @@ namespace
 inline void EeScheduler::advanceCycles(uint32_t cycles, void *caller, bool idleJump) noexcept
 {
     uint64_t elapsed = std::max<uint64_t>(1u, cycles);
+    if (!idleJump)
+    {
+        m_chargedCycles += elapsed;
+        if (cycles >= kGeneratedCheckpointCycles)
+            m_chargedLoopCycles += elapsed;
+    }
     if (g_eeClockScale > 1u && !idleJump)
     {
         g_lonePassCycles += elapsed;

@@ -1,4 +1,6 @@
 // Chunk trees and little-endian fields (collection/levels/chunks.h).
+#include "collection/levels/rounding.h"
+
 #include "collection/levels/chunks.h"
 
 #include <algorithm>

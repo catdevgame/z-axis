@@ -420,29 +420,29 @@ namespace zge
     {
         namespace here = points::forEachCellOnSegment;
         const CollisionWorld &world = **g_collisionWorld;
-        CellRange range;
+        ee::Local<CellRange> range; // the original keeps the range in its frame, and leaves it there
         for (int axis = 0; axis < 3; ++axis)
         {
             const ee::Float *start = &segment->start.x;
-            range.low[axis] = cellIndex(world, start[axis], axis);
+            range->low[axis] = cellIndex(world, start[axis], axis);
         }
         for (int axis = 0; axis < 3; ++axis)
         {
             const ee::Float *end = &segment->end.x;
-            range.high[axis] = cellIndex(world, end[axis], axis);
+            range->high[axis] = cellIndex(world, end[axis], axis);
         }
         // (Each swap's join is an entry block of the original.)
         constexpr uint32_t kSwapped[3] = {here::taken, here::taken2, here::taken3};
         for (int axis = 0; axis < 3; ++axis)
         {
-            if (range.high[axis] < range.low[axis])
-                std::swap(range.low[axis], range.high[axis]);
+            if (range->high[axis] < range->low[axis])
+                std::swap(range->low[axis], range->high[axis]);
         }
         for (int axis = 0; axis < 3; ++axis)
-            range.low[axis] = clampToGrid(range.low[axis], world.cellCount[axis]);
+            range->low[axis] = clampToGrid(range->low[axis], world.cellCount[axis]);
         for (int axis = 0; axis < 3; ++axis)
-            range.high[axis] = clampToGrid(range.high[axis], world.cellCount[axis]);
-        return visitCells(world, range, visit, context);
+            range->high[axis] = clampToGrid(range->high[axis], world.cellCount[axis]);
+        return visitCells(world, *range, visit, context);
     }
     READABLE_FUNCTION(forEachCellOnSegment, Verified);
 
@@ -451,16 +451,16 @@ namespace zge
         const CollisionWorld &world = **g_collisionWorld;
         const ee::Float *centre = &sphere->centre.x;
         const ee::Float radius = sphere->radius;
-        CellRange range;
+        ee::Local<CellRange> range; // the original keeps the range in its frame, and leaves it there
         for (int axis = 0; axis < 3; ++axis)
-            range.low[axis] = cellIndex(world, centre[axis] - radius, axis);
+            range->low[axis] = cellIndex(world, centre[axis] - radius, axis);
         for (int axis = 0; axis < 3; ++axis)
-            range.high[axis] = cellIndex(world, centre[axis] + radius, axis);
+            range->high[axis] = cellIndex(world, centre[axis] + radius, axis);
         for (int axis = 0; axis < 3; ++axis)
-            range.low[axis] = clampToGrid(range.low[axis], world.cellCount[axis]);
+            range->low[axis] = clampToGrid(range->low[axis], world.cellCount[axis]);
         for (int axis = 0; axis < 3; ++axis)
-            range.high[axis] = clampToGrid(range.high[axis], world.cellCount[axis]);
-        return visitCells(world, range, visit, context);
+            range->high[axis] = clampToGrid(range->high[axis], world.cellCount[axis]);
+        return visitCells(world, *range, visit, context);
     }
     READABLE_FUNCTION(forEachCellInSphere, Verified);
 

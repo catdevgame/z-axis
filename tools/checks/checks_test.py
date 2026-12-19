@@ -411,6 +411,43 @@ __attribute__((constructor)) static void start(void) { table[0] = ext(0); }
         self.assertEqual(objcode._ANON.sub('?A0x00000000@', '_TI1?AUProbeStop@?A0xA9A9FE86@@'),
                          objcode._ANON.sub('?A0x00000000@', '_TI1?AUProbeStop@?A0x5837FFF5@@'))
 
+    def test_a_sections_local_atoms_are_one_reference(self):
+        # (ELF and COFF: an atom may reach any local atom of its section with no relocation. Held as one reference an
+        # atom, not one a pair: 4,000 atoms of one .text were 16 million references, and the Linux worker's replays of
+        # AI were killed for memory, 14.2 GB before any chunk. What a walk reaches is what the pairs gave.)
+        n = 300
+        b = objcode._Builder('elf')
+        b.sections = [{'name': '.text', 'data': bytes(n * 4), 'size': n * 4, 'kind': 'code', 'init': False,
+                       'symbols': [(i * 4, 'f%d' % i, i % 3 == 0, False) for i in range(n)],
+                       'relocs': [(4, 2, ('sym', ('outside', True, None, 0)), 0)]},
+                      {'name': '.rodata', 'data': b'ab', 'size': 2, 'kind': 'data', 'init': False,
+                       'symbols': [(0, 'k0', True, False), (1, 'k1', True, False)], 'relocs': []}]
+        o = b.build()
+        self.assertLess(sum(len(r) for r in o.refs), 2 * n)
+        self.assertEqual(o.locals, [tuple(i for i in range(n) if i % 3)])
+        prog = objcode.Program([('B/big.o', o)])
+        local = set((0, i) for i in range(n) if i % 3)
+        # (each atom: every local atom of its section but itself, and what its relocations name)
+        self.assertEqual(set(prog.refs((0, 0))), local)
+        self.assertEqual(set(prog.refs((0, 1))), local - {(0, 1)} | {('ext', 'outside')})
+        self.assertEqual(prog.refs((0, n)), [])      # (.rodata: no local atom, nothing reached without a relocation)
+        # (a walk reaches what the pairs reach, whichever atom it starts from)
+        pairs = dict(((0, i), set(prog.refs((0, i)))) for i in range(len(o.atoms)))
+        for root in ((0, 0), (0, 1), (0, 2), (0, n), (0, n + 1)):
+            want, todo = set(), [root]
+            while todo:
+                node = todo.pop()
+                if node not in want:
+                    want.add(node)
+                    todo.extend(pairs.get(node, ()))
+            seen, _ = prog.walk([root])
+            self.assertEqual(seen, want, root)
+        # (a stopped atom gives the section's atoms to no one, and the next one still does)
+        seen, _ = prog.walk([(0, 0), (0, 3)], stop=lambda node: node == (0, 3))
+        self.assertEqual(seen, local | {(0, 0), (0, 3), ('ext', 'outside')})
+        again = objcode.Obj.from_json(o.to_json())
+        self.assertEqual((again.refs, again.locals), (o.refs, o.locals))
+
     def test_a_weak_copy_is_one_node(self):
         a, b = objcode.Obj(), objcode.Obj()
         for o in (a, b):
@@ -1154,6 +1191,43 @@ class ReleaseCheckLauncher(unittest.TestCase):
         self.assertEqual(len(self.check(None)), 1)
         self.assertEqual(len(self.check(self.TOLD.replace(b'Z.app', b'Y.app'))), 1)
         self.assertEqual(len(self.check(self.TOLD, program='Other.exe')), 2)
+
+
+class ReleaseCheckMethod(unittest.TestCase):
+    """release_check.build_method and built_by_method: an APK's runner says how it was built ("zx-app-build ...",
+    ps2/CMakeLists.txt), and one built another way than the tree's platform/android/release-build.cmake is refused:
+    the releases before 1.5.0 were built from each builder's memory of the one before (the debug panel off in some,
+    Dave Mirra 2's save folders one of three in some)."""
+
+    def problems(self, runner, tree=None):
+        c = release_check.Check('t', tree or release_check.TREE, '1.5.0', [], False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            release_check.built_by_method(c, runner, 'libzx-runner.so')
+        return c.problems
+
+    def test_the_trees_method(self):
+        want = release_check.build_method(release_check.TREE)
+        self.assertRegex(want, r'^config=Release lto=off debug-ui=on game-modules=shared dev-checks=off games=[0-9a-f]{12}$')
+        # (the games' list as the Mac's and the Windows packages have it: Dave Mirra 2's three save folders)
+        with open(os.path.join(release_check.TREE, release_check.METHOD_FILE)) as f:
+            self.assertIn('BASLUS-20159BMX2GAME/BMX2SAVE.DAT,BASLUS-20159BMX2PARK,BASLUS-20159BMX2RPLY;bmx|', f.read())
+        self.assertEqual(self.problems(b'\0zx-app-version 1.5.0\0zx-app-build ' + want.encode() + b'\0'), [])
+
+    def test_built_otherwise(self):
+        want = release_check.build_method(release_check.TREE)
+        for other in (want.replace('config=Release', 'config=Debug'), want.replace('lto=off', 'lto=on'), want.replace('debug-ui=on', 'debug-ui=off'),
+                      want.replace('game-modules=shared', 'game-modules=static'), want[:-12] + '0' * 12):
+            got = self.problems(b'\0zx-app-build ' + other.encode() + b'\0')
+            self.assertEqual(len(got), 1, other)
+            self.assertIn('not by the release\'s method', got[0])
+        # (a runner from before the line, and a tree without the file)
+        self.assertIn('does not say how it was built', self.problems(b'\0zx-app-version 1.4.1\0')[0])
+        d = tempfile.mkdtemp()
+        try:
+            self.assertIsNone(release_check.build_method(d))
+            self.assertEqual(len(self.problems(b'\0zx-app-build ' + want.encode() + b'\0', tree=d)), 1)
+        finally:
+            shutil.rmtree(d)
 
 
 class AddedMiddleDot(unittest.TestCase):

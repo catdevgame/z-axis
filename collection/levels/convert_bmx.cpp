@@ -1,6 +1,8 @@
 // BMX XXX's converter (collection/levels/convert.h): the model in BMX XXX's
 // records (ZGE4) in The Bronx's level row, CHL_MULY. Ported from the
 // tooling's bmx_level_convert.py, the reference.
+#include "collection/levels/rounding.h"
+
 #include "converter.h"
 
 #include "collection/levels/text.h"
@@ -30,13 +32,14 @@ namespace zx::app::levels
                     w.u8(static_cast<uint8_t>(c));
                 w.u8(static_cast<uint8_t>(g.fogAlpha));
             }
-            w.f32(g.fogEnd - g.fogStart).f32(g.fogEnd);
+            w.f32(g.farClip - g.fogStart).f32(g.farClip); // (the fog ends at the far clip)
             return w.take();
         }
 
         // BMX XXX's sky: AI's form, no fog (the stock competition levels'),
-        // the far clip 360 m.
-        const SkyForm kBmxSky = {kPartFlagsSky, kInstanceDecoration | kInstanceSky, 0, 240.0, 360.0, 360.0, &bmxGlobalsTags};
+        // the far clip 360 m; a level with fog of its own (AI's) keeps it, its
+        // far clip up to 600 m (CHL_MNCO's).
+        const SkyForm kBmxSky = {kPartFlagsSky, kInstanceDecoration | kInstanceSky, 0, 240.0, 360.0, 360.0, &bmxGlobalsTags, 360.0, 600.0};
 
         // BMX XXX's props: the class data the sound name, a 64-byte text
         // (dynamicsObjectTouched plays "DynamicsObject.<it>" and the knock's
@@ -132,10 +135,7 @@ namespace zx::app::levels
                 // BMX XXX's ids are name hashes
                 const uint32_t objectId = uniqueId(piece.name);
                 const uint32_t partId = uniqueId(piece.name + "_part");
-                std::set<int> surfaceSet;
-                for (const auto &f : piece.faces)
-                    surfaceSet.insert(f[0]);
-                const std::vector<int> surfaces(surfaceSet.begin(), surfaceSet.end());
+                const std::vector<int> surfaces = surfacesOf(piece);
                 std::map<int, int> local;
                 for (size_t i = 0; i < surfaces.size(); ++i)
                     local[surfaces[i]] = static_cast<int>(i);
@@ -145,7 +145,7 @@ namespace zx::app::levels
                 for (const auto &f : piece.faces)
                 {
                     const Surface &s = m_surfaces[static_cast<size_t>(f[0])];
-                    part.faces.push_back(Face::make(local[f[0]], f[1], f[2], f[3], piece.collides, s.facesTwoSided || s.twoSided));
+                    part.faces.push_back(Face::make(local[f[0]], f[1], f[2], f[3], piece.collides && !s.loose, s.facesTwoSided || s.twoSided));
                 }
                 for (int s : surfaces)
                 {
@@ -165,10 +165,15 @@ namespace zx::app::levels
                     colours.push_back({c[0], c[1], c[2], c[3]});
                 for (const Vec2 &uv : piece.uvs)
                     uvs.push_back(ByteWriter().f32s(uv).take());
+                // (the collision's, which a piece that does not collide has none
+                // of: one for all its faces, as every stock part has the stream,
+                // and a table of one entry is what it costs)
                 for (const auto &f : piece.faces)
                     faceNormals.push_back(ByteWriter()
-                                              .f32s(faceNormal(piece.positions[static_cast<size_t>(f[1])], piece.positions[static_cast<size_t>(f[2])],
-                                                               piece.positions[static_cast<size_t>(f[3])]))
+                                              .f32s(piece.collides ? faceNormal(piece.positions[static_cast<size_t>(f[1])],
+                                                                                piece.positions[static_cast<size_t>(f[2])],
+                                                                                piece.positions[static_cast<size_t>(f[3])])
+                                                                   : Vec3{0.0, -1.0, 0.0})
                                               .take());
                 part.stream(StreamKind::Normals) = Stream::ofIndexed(IndexedStream::make(normals));
                 part.stream(StreamKind::Colours) = Stream::ofIndexed(IndexedStream::make(colours));
@@ -210,7 +215,7 @@ namespace zx::app::levels
                 for (int s : surfaces)
                 {
                     const Surface &surface = m_surfaces[static_cast<size_t>(s)];
-                    Chunk m = aiMaterial(surface.name, surface.texture, surface.twoSided, surface.layer);
+                    Chunk m = aiMaterial(surface.name, surface.texture, surface.twoSided, surface.layer, surface.decal);
                     m.data[kMaterialSound] = static_cast<uint8_t>(surface.sound);
                     materials.push_back(std::move(m));
                 }
@@ -244,15 +249,12 @@ namespace zx::app::levels
                     Part &part = obj.parts[0].part;
                     std::vector<Vec3> world;
                     for (const Vec3 &p : part.positions)
-                    {
-                        const Vec3 t = quatRotate(inst.rotation, p);
-                        world.push_back({t[0] + inst.position[0], t[1] + inst.position[1], t[2] + inst.position[2]});
-                    }
+                        world.push_back(inst.world(p));
                     TagBuffer buffer;
                     buffer.indices.assign(3 * part.faces.size(), -1);
                     std::map<std::pair<int, uint32_t>, int> indexOf; // the mark's (link kind, tag word) -> record
                     for (size_t f = 0; f < part.faces.size(); ++f)
-                        for (size_t k = 0; k < 3; ++k)
+                        for (size_t k = 0; k < 3 && (part.faces[f].flags & Face::kCollides); ++k)
                         {
                             const Vec3 &a = world[part.faces[f].vertices[k]], &b = world[part.faces[f].vertices[(k + 1) % 3]];
                             const EdgeMark *mark = nullptr;

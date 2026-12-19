@@ -288,6 +288,11 @@ public:
     void accountCycles(uint32_t cycles) noexcept;
     // Emulated EE cycles since reset (advanced by guest work and idle waits).
     [[nodiscard]] uint64_t eeCycle() const noexcept { return m_eeCycle; }
+    // The cycles guest code was charged since reset, as charged (before ZX_EE_SCALE, no idle jump in them), and those
+    // of them charged at a branch back (32 each; a dispatch charges 8): what two sets of code charge for the same
+    // work, whatever the clock (ZX_EE_TIME, ee/profile.cpp).
+    [[nodiscard]] uint64_t chargedCycles() const noexcept { return m_chargedCycles; }
+    [[nodiscard]] uint64_t chargedLoopCycles() const noexcept { return m_chargedLoopCycles; }
     // Passes of the run loop (each dispatch, event, thread switch or idle wait is at least one) and checkpoints come
     // due, counted together: one more between two moments of a thread means only the dispatch of that thread's pc
     // ran between them (fncheck's recorder resumes a call it parked with none of its calls open only so).
@@ -471,6 +476,7 @@ private:
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
+    uint64_t m_chargedCycles = 0, m_chargedLoopCycles = 0; // (chargedCycles)
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};

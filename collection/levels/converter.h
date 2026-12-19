@@ -116,12 +116,16 @@ namespace zx::app::levels
         Colour baseColour{1.0, 1.0, 1.0, 1.0};
         std::optional<Bytes> layer; // #layer=<32 hex digits>
         uint32_t word = 0;          // #tag=W: the faces' tag word (0 none)
+        bool loose = false;         // #nocollide: its faces do not collide in an object that does (decals)
+        bool decal = false;         // #decal: it lies on its own object, which is drawn with the opaque ones
         int source = -1;            // the model's material index (-1: none)
         // The bike games' forms: the surface kind and launch byte, BMX XXX's sound.
         bool bikeRead = false;
         int bikeKind = 0;
         int launch = 50;
         int sound = 0;
+
+        bool blended() const { return layer && ((*layer)[0] & 0x20) != 0; } // (ABE)
     };
 
     // A level object to be: vertices in object space (game axes), faces with
@@ -153,6 +157,7 @@ namespace zx::app::levels
         bool hidden = false;
         bool sky = false;
         bool dynamics = false; // a dynamics prop (DynamicsForm's flags and tags)
+        bool mirrored = false; // its mesh mirrored in x, then turned
     };
 
     struct EdgeMark
@@ -205,6 +210,15 @@ namespace zx::app::levels
         std::array<int, 3> light{0x80, 0x80, 0x80};
     };
 
+    // A #globals node: the clear colour and the fog (its alpha 0: none) of the
+    // game the level is from, as that game shows them.
+    struct SourceGlobals
+    {
+        std::array<int, 3> clear{}, fog{};
+        int fogAlpha = 0;
+        double fogStart = 0, fogEnd = 0, farClip = 0;
+    };
+
     // How one game draws a converted level's sky and reads its Globals point.
     struct SkyForm
     {
@@ -213,6 +227,9 @@ namespace zx::app::levels
         int fogAlpha;
         double fogStart, fogEnd, farClip;
         Bytes (*tags)(const Globals &);
+        // The least and the most far clip a level from another game gets with
+        // its fog; 0: the game draws no fog (DM2).
+        double leastFogFar, mostFogFar;
     };
 
     // A dynamics prop (#dynamics) is an object of the DynamicsObject type:
@@ -280,6 +297,10 @@ namespace zx::app::levels
         virtual Bytes textureFile();
         virtual Bytes sceneFile(const Vec3 &low, const Vec3 &high);
         virtual void useSkyLook(const SkyLook &look);
+        // The Globals of a level that has its own game's: its clear colour,
+        // and its fog where both games draw one, none otherwise (its colour
+        // over the source's sky is a sky the level never had).
+        void useSourceGlobals(const SourceGlobals &source);
 
         // A piece's object header: its bounds, the id, its name and hash.
         static GeoHeader objectHeader(const Piece &piece, uint32_t objectId);
@@ -289,6 +310,22 @@ namespace zx::app::levels
         Bytes dynamicsInstanceTags(const DynamicsDefinition &definition) const;
 
         ScenePoint globalsPoint();
+        // The piece's surfaces in the order its part draws them: the blended
+        // ones last, over what they lie on.
+        std::vector<int> surfacesOf(const Piece &piece) const;
+        // Whether the piece has a material that blends with other objects (one
+        // that is no #decal).
+        bool blendsOver(const Piece &piece) const;
+        // A solid face of the level that faces up, in the world, with its
+        // bounds across the ground; and the height of the nearest one under a
+        // point (from 0.1 m above it).
+        struct Floor
+        {
+            double x0, x1, z0, z1;
+            Vec3 a, b, c;
+        };
+        std::vector<Floor> floors() const;
+        static std::optional<double> floorBelow(const std::vector<Floor> &floors, const Vec3 &p);
         // An idle camera behind and above the PlayerOne spawn, looking at it
         // (none without a PlayerOne).
         std::optional<Camera> startCamera() const;
@@ -323,6 +360,7 @@ namespace zx::app::levels
         std::vector<EdgeMark> m_edgeMarks;
         std::set<std::string> m_names; // upper-cased (shortName)
         std::optional<Globals> m_globals;
+        std::optional<SourceGlobals> m_sourceGlobals;
 
     private:
         void addObject(const std::string &name, const Node &node, const Mesh &mesh, const TagMap &tags);
@@ -349,7 +387,7 @@ namespace zx::app::levels
 
     // The material record of AI and BMX XXX (0xA0 bytes): one layer showing
     // the texture, with a #layer's blending and tests.
-    Chunk aiMaterial(const std::string &name, const std::string &texture, bool twoSided, const std::optional<Bytes> &layer);
+    Chunk aiMaterial(const std::string &name, const std::string &texture, bool twoSided, const std::optional<Bytes> &layer, bool decal);
     // A MATI layer's four state words: `base`, with the blending and the
     // tests of `given` (a #layer tag's 16 bytes).
     std::array<uint32_t, 4> layerState(const std::array<uint32_t, 4> &base, const std::optional<Bytes> &given);

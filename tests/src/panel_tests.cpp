@@ -924,6 +924,18 @@ void register_panel_tests()
             t.IsTrue(near(tall.width, 300.0f) && tall.x >= 0.0f && tall.y >= 0.0f, "a narrow window: half its width, inside it");
             const Rect none = overlayPlace(0.0f, 1080.0f);
             t.IsTrue(none.width == 0.0f && none.height == 0.0f, "no window: no place");
+            // A 16:10 tablet's single screen (2960 x 1848): half its height, in the corner; the game's 4:3 picture
+            // (2464 wide, centred) keeps its left 65 hundredths clear of it, and the overlay's bar buttons and return
+            // button are over 70 of the tablet's pixels a side.
+            const Rect tablet = overlayPlace(2960.0f, 1848.0f);
+            const float scale = tablet.height / kScreen.height;
+            t.IsTrue(near(tablet.height, 924.0f) && near(tablet.width, 924.0f * kScreen.width / kScreen.height),
+                     "a 16:10 tablet: half its height");
+            t.IsTrue(near(tablet.x + tablet.width, 2960.0f - kEdge * scale) && near(tablet.y + tablet.height, 1848.0f - kEdge * scale),
+                     "in its bottom right corner");
+            t.IsTrue(tablet.x > 248.0f + 2464.0f * 0.65f, "65 hundredths of the 4:3 picture's width stay clear, on its left");
+            t.IsTrue(kBarHeight * scale > 70.0f && kLiveReturnTouch.height * scale > 70.0f && kSplitReturnTouch.width * scale > 70.0f,
+                     "its buttons stay a finger's size there");
         });
 
         tc.Run("the live screen's overlays stay apart and inside the screen", [](TestCase &t) {

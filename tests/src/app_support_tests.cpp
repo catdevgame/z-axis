@@ -3,6 +3,7 @@
 #include "collection/disc_check.h"
 #include "collection/game_setup.h"
 #include "collection/card_import.h"
+#include "collection/unlocked_saves.h"
 #include "collection/levels/convert.h"
 #include "collection/levels/export.h"
 #include "collection/levels/geometry.h"
@@ -15,6 +16,7 @@
 #include "runtime/panel_snapshot.h"
 #include "runtime/game_files.h"
 #include "test_zip_builder.h"
+#include "card_save_files.h"
 
 #include <algorithm>
 #include <chrono>
@@ -24,7 +26,9 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace zx::app;
@@ -135,6 +139,19 @@ namespace
         std::memcpy(card.data() + (kAllocOffset + 4u) * kCluster, big.data(), big.size());
         std::memcpy(card.data() + (kAllocOffset + 6u) * kCluster, small.data(), small.size());
         return card;
+    }
+
+    // The save files of card_save_files.h, by the names they would have: dm2.psu, dm2.max, dm2.cbs.
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> saveTestFiles()
+    {
+        namespace tf = zx::test_files;
+        std::vector<uint8_t> psu(tf::kDm2PsuBytes);
+        mz_ulong size = static_cast<mz_ulong>(psu.size());
+        if (mz_uncompress(psu.data(), &size, tf::kDm2PsuPacked, static_cast<mz_ulong>(sizeof(tf::kDm2PsuPacked))) != MZ_OK || size != psu.size())
+            psu.clear();
+        return {{"dm2.psu", std::move(psu)},
+                {"dm2.max", std::vector<uint8_t>(tf::kDm2Max, tf::kDm2Max + sizeof(tf::kDm2Max))},
+                {"dm2.cbs", std::vector<uint8_t>(tf::kDm2Cbs, tf::kDm2Cbs + sizeof(tf::kDm2Cbs))}};
     }
 
     void writeFile(const std::filesystem::path &path, const std::vector<uint8_t> &bytes)
@@ -877,6 +894,166 @@ void register_app_support_tests()
             t.IsTrue(readFile(bmxFile) == bmxData, "BMX XXX: the data file, byte for byte");
         });
 
+        // card_save_files.h: a Dave Mirra BMX 2 save the game wrote, as the .psu and .max mymc++ exported and a
+        // .cbs packed like CodeBreaker's (how each was made: the header's comment).
+        tc.Run("single-save files: a real .psu, .max and .cbs give the save the card had", [](TestCase &t)
+        {
+            TempDir data;
+            const std::string folder = "BASLUS-20159BMX2GAME";
+            std::vector<uint8_t> first;
+            for (const auto &[name, whole] : saveTestFiles())
+            {
+                writeFile(data.path / name, whole);
+                CardSave save;
+                std::string error;
+                t.IsTrue(readCardSave(data.path / name, folder, save, &error), name + ": read: " + error);
+                t.Equals(save.name, folder, name + ": the folder's name");
+                t.Equals(save.files.size(), static_cast<size_t>(3u), name + ": its three files");
+                std::vector<uint8_t> game, icon;
+                for (const auto &[file, bytes] : save.files)
+                    if (file == "BMX2SAVE.DAT" || file == "icon.sys")
+                        (file == "icon.sys" ? icon : game) = bytes;
+                    else
+                        t.IsTrue(file == folder && bytes == std::vector<uint8_t>(1024u, 0u), name + ": the third file");
+                // (games/dm2/game/memory_card.h GameSaveFile: its magic, its size, then the saved game)
+                t.IsTrue(game.size() == 0x6080u && game[0] == 0x1Cu && game[1] == 0x51u && game[2] == 0x81u && game[3] == 0x2Au &&
+                             game[4] == 0x80u && game[5] == 0x60u,
+                         name + ": BMX2SAVE.DAT is the game's save file");
+                t.IsTrue(icon.size() == 964u && std::memcmp(icon.data(), "PS2D", 4) == 0, name + ": icon.sys");
+                t.Equals(sha256Hex(game.data(), game.size()), std::string("8ac2887908b2b04457cce578ceada2b20affd86f8afeff5a818b0d0a07011ea4"), name + ": byte for byte");
+                if (first.empty())
+                    first = game;
+                t.IsTrue(game == first, name + ": the same save as the other formats give");
+                t.IsTrue(cardSaveNames(whole) == std::vector<std::string>{folder}, name + ": the save it holds");
+                t.IsFalse(readCardSave(data.path / name, "BASLUS-20327CEAIGAME", save, &error), name + ": another game's save is not in it");
+
+                // Through the importers, as a card image goes.
+                TempDir dir;
+                const auto file = dir.path / "Saves" / "Career.sav";
+                t.IsTrue(importCardSaveToFile(data.path / name, folder, file, false, &error, "BMX2SAVE.DAT"), name + ": import: " + error);
+                t.IsTrue(readFile(file) == game, name + ": the native save file");
+                t.IsFalse(importCardSaveToFile(whole, folder, file, false, &error, "BMX2SAVE.DAT"),
+                          name + ": a save there is kept");
+                t.IsTrue(importCardSave(data.path / name, folder, dir.path / "slot1", false, &error) &&
+                             readFile(dir.path / "slot1" / folder / "BMX2SAVE.DAT") == game,
+                         name + ": the card folder: " + error);
+            }
+        });
+
+        tc.Run("single-save files: a damaged or unknown file is refused and nothing is written", [](TestCase &t)
+        {
+            const std::vector<std::pair<std::string, std::vector<uint8_t>>> files = saveTestFiles();
+            const std::string folder = "BASLUS-20159BMX2GAME";
+            TempDir dir;
+            const auto target = dir.path / "Saves" / "Career.sav";
+            auto refused = [&](const std::vector<uint8_t> &bytes, const std::string &what)
+            {
+                CardSave save;
+                std::string error;
+                t.IsTrue(!readCardSave(bytes, folder, save, &error) && !error.empty(), what + ": not read, with a reason");
+                t.IsTrue(!importCardSaveToFile(bytes, folder, target, false, &error, "BMX2SAVE.DAT") && !std::filesystem::exists(target),
+                         what + ": no save file written");
+                t.IsTrue(importCardFolders(bytes, {folder}, dir.path / "card", true).empty() && !std::filesystem::exists(dir.path / "card" / folder),
+                         what + ": no folder written");
+            };
+            for (const auto &[name, whole] : files)
+            {
+                t.IsTrue(whole.size() > 1000u, name + ": the test file is there");
+                if (whole.size() <= 1000u)
+                    continue;
+                // Cut short: in its files, and in its header.
+                refused(std::vector<uint8_t>(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(whole.size() / 2u)), name + " cut in half");
+                refused(std::vector<uint8_t>(whole.begin(), whole.begin() + 100), name + " cut to 100 bytes");
+            }
+            // A .cbs whose body is not CodeBreaker's (one that another key packed, or a damaged one).
+            std::vector<uint8_t> cbs = files[2].second;
+            if (cbs.size() > 0x200u)
+            {
+                for (size_t i = 0x128u; i < cbs.size(); ++i)
+                    cbs[i] = static_cast<uint8_t>(cbs[i] ^ 0x5Au);
+                refused(cbs, "a .cbs with another body");
+                cbs = files[2].second;
+                cbs[8] = 0xFFu; // (a header longer than the file)
+                cbs[9] = 0xFFu;
+                cbs[10] = 0xFFu;
+                refused(cbs, "a .cbs with a bad header");
+            }
+            // A .max that says it unpacks to more than any card.
+            std::vector<uint8_t> max = files[1].second;
+            if (max.size() > 0x5Cu)
+            {
+                max[0x5Bu] = 0x7Fu;
+                refused(max, "a .max with an impossible length");
+            }
+            // Not a save at all.
+            CardSave save;
+            std::string error;
+            const std::vector<uint8_t> text(4000u, static_cast<uint8_t>('a'));
+            refused(text, "a text file");
+            t.IsFalse(readCardSave(text, folder, save, &error), "a text file");
+            t.IsTrue(error.find(".psu") != std::string::npos && error.find(".cbs") != std::string::npos,
+                     "its reason names the files that can be read: " + error);
+            refused({}, "an empty file");
+            t.IsTrue(cardSaveNames(text).empty() && cardSaveNames({}).empty(), "and holds no save");
+            t.IsFalse(readCardSave(dir.path / "missing.psu", folder, save, &error), "a file that is not there");
+        });
+
+        tc.Run("a card image's saves are listed, for the notice of another region's save", [](TestCase &t)
+        {
+            std::vector<uint8_t> big(1500u, 7u);
+            const std::vector<uint8_t> card = makeCard("BESLES-50480CEAIGAME", big, "PS2D-icon");
+            t.IsTrue(cardSaveNames(card) == std::vector<std::string>{"BESLES-50480CEAIGAME"}, "the card's save folder");
+            CardSave save;
+            std::string error;
+            t.IsFalse(readCardSave(card, "BASLUS-20327CEAIGAME", save, &error), "another region's save is not the game's");
+            t.IsTrue(cardSaveNames(makeCard("BASLUS-20327CEAIGAME", big, "x", true)).empty(), "a deleted save is not listed");
+        });
+
+        tc.Run("Everything Unlocked: each game's save is in the app and is written only where there is none", [](TestCase &t)
+        {
+            namespace col = zx::collection;
+            // (each game's save file: the card's data file. DM2's is games/dm2/game/memory_card.h GameSaveFile; the
+            // others the byte sum, then the game's buffer: engine/host/save_files.h)
+            const struct
+            {
+                const char *game;
+                size_t bytes;
+            } saves[] = {{"ai", 459780u}, {"dm2", 0x6080u}, {"bmx", 143748u}};
+            for (const auto &save : saves)
+            {
+                t.IsTrue(col::hasUnlockedSave(save.game), std::string(save.game) + ": the app has it");
+                const std::vector<uint8_t> bytes = col::unlockedSave(save.game);
+                t.Equals(bytes.size(), save.bytes, std::string(save.game) + ": a save of the game's size");
+                if (bytes.size() != save.bytes)
+                    continue;
+                if (std::string(save.game) == "dm2")
+                    t.IsTrue(bytes[0] == 0x1Cu && bytes[1] == 0x51u && bytes[2] == 0x81u && bytes[3] == 0x2Au, "dm2: the save file's magic");
+                else
+                {
+                    uint32_t sum = 0, stored = 0;
+                    for (size_t i = 4; i < bytes.size(); ++i)
+                        sum += bytes[i];
+                    std::memcpy(&stored, bytes.data(), 4);
+                    t.Equals(stored, sum, std::string(save.game) + ": its byte sum, as the game checks it");
+                }
+                TempDir dir;
+                std::string error;
+                const auto file = dir.path / "Saves" / (std::string(col::kUnlockedProfile) + ".sav");
+                t.IsTrue(col::writeUnlockedSave(save.game, dir.path / "Saves", col::kUnlockedProfile, &error), std::string(save.game) + ": written: " + error);
+                t.IsTrue(readFile(file) == bytes, std::string(save.game) + ": the profile's save");
+                // A save there already (the player's own of that name) is kept.
+                writeFile(file, {1u, 2u, 3u});
+                t.IsTrue(col::writeUnlockedSave(save.game, dir.path / "Saves", col::kUnlockedProfile, &error) &&
+                             readFile(file) == std::vector<uint8_t>{1u, 2u, 3u},
+                         std::string(save.game) + ": a save of that name is not written over");
+            }
+            std::string error;
+            TempDir dir;
+            t.IsTrue(!col::hasUnlockedSave("other") && col::unlockedSave("other").empty() &&
+                         !col::writeUnlockedSave("other", dir.path, col::kUnlockedProfile, &error) && !error.empty(),
+                     "a game the app has none for");
+        });
+
         tc.Run("mods: the folders in Mods, by name, the loose layout's left out", [](TestCase &t)
         {
             TempDir dir;
@@ -1207,8 +1384,15 @@ void register_app_support_tests()
                 t.IsTrue(mapSlotFor(park, "dm2") == mapSlot("dm2", "PARK") && mapSlot("dm2", "PARK")->park && !mapSlotFor(park, "ai") &&
                              !mapSlotFor(park, "bmx") && mapSlotFor(maps[0], "dm2") != mapSlot("dm2", "PARK"),
                          "a DM2 park plays in DM2 only, and no map is converted into the park slot");
-                t.IsTrue(mapSlotsOf("ai").size() == 2 && mapSlotsOf("dm2").size() == 9 && mapSlotsOf("bmx").size() == 8,
-                         "the slots: AI's Tutorial and Movie Lot, DM2's eight FREERIDE rows and its park, BMX XXX's eight rows");
+                size_t aiLent = 0;
+                for (const MapSlot *slot : mapSlotsOf("ai"))
+                    aiLent += slot->lent ? 1 : 0;
+                t.IsTrue(mapSlotsOf("ai").size() == 8 && aiLent == 2 && mapSlotsOf("dm2").size() == 9 && mapSlotsOf("bmx").size() == 8,
+                         "the slots: AI's Tutorial and Movie Lot (and its six other free skate levels, lent to no map), DM2's eight "
+                         "FREERIDE rows and its park, BMX XXX's eight rows");
+                CustomMap inCivic = maps[0];
+                inCivic.slot = "CIVIC";
+                t.IsTrue(!mapSlotFor(inCivic, "ai") && !mapSlotFor(inCivic, "dm2"), "a map's files in a level lent to no map: not started");
             }
             t.IsTrue(mapSlotOf("ai") == mapSlot("ai", "TUT") && mapSlotOf("dm2") == mapSlot("dm2", "WOODWARD") &&
                          mapSlotOf("bmx") == mapSlot("bmx", "CHL_MULY") && !mapSlotOf("xyz"),
@@ -1254,14 +1438,17 @@ void register_app_support_tests()
                      "a map read converted: its folder not read (its files are the memory folder's)");
             folders.customMap = maps[0].folder;
             folders.customMapSlot = maps[0].slot;
+            folders.customMapRider = 7;
             const zx::BootConfig boot = gameBootConfig("ai", settings, paths, gameSettingsProfile("ai"), folders, noEnv);
             const std::string *given = boot.find("ZX_MODS_DIR");
             t.IsTrue(given && *given == zx::game_files::modsText(roots), "the boot's mods are those");
             t.IsTrue(boot.find("ZX_DEV_START_LEVEL") && *boot.find("ZX_DEV_START_LEVEL") == "ESTATE" &&
-                         boot.find("ZX_DEV_START_SKATER") && *boot.find("ZX_DEV_START_SKATER") == "ask" && boot.find("ZX_ESTATE") &&
+                         boot.find("ZX_DEV_START_SKATER") && *boot.find("ZX_DEV_START_SKATER") == "7" && boot.find("ZX_ESTATE") &&
                          *boot.find("ZX_ESTATE") == "1" && boot.find("ZX_AI_KEEP_LEVEL_RECORDS") &&
-                         *boot.find("ZX_AI_KEEP_LEVEL_RECORDS") == "1",
-                     "started into the slot's free skate with the Estate's entry on, the skater the player's choice, the level's records kept");
+                         *boot.find("ZX_AI_KEEP_LEVEL_RECORDS") == "1" && boot.find("ZX_DEV_START_DIRECT") &&
+                         *boot.find("ZX_DEV_START_DIRECT") == "1",
+                     "started straight into the slot's free skate (no menu walked) with the Estate's entry on, the skater the map "
+                     "page's row has, the level's records kept");
             // DM2's boot into its map: the start, the rider the player's.
             {
                 const std::vector<CustomMap> dm2Maps = listCustomMaps(mapsFolder);
@@ -1278,11 +1465,23 @@ void register_app_support_tests()
                 }
                 const zx::BootConfig dm2Boot = gameBootConfig("dm2", settings, paths, gameSettingsProfile("dm2"), dm2Folders, noEnv);
                 t.IsTrue(dm2Map && dm2Boot.find("ZX_DEV_START_LEVEL") && *dm2Boot.find("ZX_DEV_START_LEVEL") == "0" &&
-                             dm2Boot.find("ZX_DEV_START_SKATER") && *dm2Boot.find("ZX_DEV_START_SKATER") == "ask" &&
+                             !dm2Boot.find("ZX_DEV_START_SKATER") && dm2Boot.find("ZX_DEV_START_DIRECT") &&
                              !dm2Boot.find("ZX_DM2_PARK_FILE") && !dm2Boot.find("ZX_ESTATE") &&
                              dm2Boot.find("ZX_DM2_LEVEL_CAMERA_POINTS") && *dm2Boot.find("ZX_DM2_LEVEL_CAMERA_POINTS") == "1" &&
                              dm2Boot.find("ZX_DM2_KEEP_LEVEL_RECORDS") && *dm2Boot.find("ZX_DM2_KEEP_LEVEL_RECORDS") == "1",
-                         "DM2 started into FREERIDE's Woodward Camp row, the rider the player's choice, the map's camera points on");
+                         "DM2 started straight into FREERIDE's Woodward Camp, the rider the game's own without a pick, the map's "
+                         "camera points on");
+                // DM2's park slot is the park editor's own load: through the
+                // game's menus, the rider asked there.
+                BootFolders parkFolders = dm2Folders;
+                parkFolders.customMapSlot = "PARK";
+                parkFolders.customMapPark = "park.dat";
+                parkFolders.customMapRider = 3;
+                const zx::BootConfig parkBoot = gameBootConfig("dm2", settings, paths, gameSettingsProfile("dm2"), parkFolders, noEnv);
+                t.IsTrue(dm2Map && parkBoot.find("ZX_DEV_START_LEVEL") && *parkBoot.find("ZX_DEV_START_LEVEL") == "PARK" &&
+                             parkBoot.find("ZX_DEV_START_SKATER") && *parkBoot.find("ZX_DEV_START_SKATER") == "ask" &&
+                             !parkBoot.find("ZX_DEV_START_DIRECT") && parkBoot.find("ZX_DM2_PARK_FILE"),
+                         "a park: not the direct start");
             }
             // BMX XXX's boot into its map: The Bronx's NPC riders left out
             // unless the map keeps them; AI's boot has no such switch.
@@ -1317,14 +1516,132 @@ void register_app_support_tests()
                 t.IsTrue(boot.find("ZX_MODS_DIR") && *boot.find("ZX_MODS_DIR") == zx::game_files::modsText({mods, mods / "10-rails"}) &&
                              boot.find("ZX_DEV_START_LEVEL") && *boot.find("ZX_DEV_START_LEVEL") == "0",
                          "a converted map: started into the player's slot, its folder not read");
+                converted.customMapSlot = "TUT";
+                const zx::BootConfig own = gameBootConfig("ai", settings, paths, gameSettingsProfile("ai"), converted, noEnv);
+                converted.customMapOtherGame = true;
+                const zx::BootConfig other = gameBootConfig("ai", settings, paths, gameSettingsProfile("ai"), converted, noEnv);
+                t.IsTrue(!own.find("ZX_AI_SETTLED_START") && other.find("ZX_AI_SETTLED_START") &&
+                             *other.find("ZX_AI_SETTLED_START") == "1" && !own.find("ZX_MAP_DRAW_ROOM") &&
+                             other.find("ZX_MAP_DRAW_ROOM") && *other.find("ZX_MAP_DRAW_ROOM") == "1",
+                         "the level settled before a start and more draws a frame: only for a map made in another game");
             }
 
-            // The setting: app-wide, off by default.
-            t.IsTrue(!parseSettings("", nullptr).customFreeplay, "Custom Freeplay is off by default");
-            Settings on;
-            on.customFreeplay = true;
-            t.IsTrue(parseSettings(formatSettings(on), nullptr).customFreeplay, "[general] custom_freeplay round-trips");
+            // The setting: app-wide, on by default.
+            t.IsTrue(parseSettings("", nullptr).customFreeplay, "Custom Freeplay is on by default");
+            Settings off;
+            off.customFreeplay = false;
+            t.IsTrue(!parseSettings(formatSettings(off), nullptr).customFreeplay, "[general] custom_freeplay round-trips");
             t.IsTrue(appWideKey("general", "custom_freeplay"), "it is the app's, not a game's");
+        });
+
+        tc.Run("custom freeplay: the stock levels listed for a player are those that fit it", [](TestCase &t)
+        {
+            // Every game's levels, named as the game shows them.
+            std::map<std::string, size_t> count;
+            for (const StockLevel &level : stockLevels())
+                ++count[level.game];
+            t.IsTrue(stockLevels().size() == 25 && count["ai"] == 9 && count["dm2"] == 8 && count["bmx"] == 8,
+                     "25 stock levels: AI's nine folders, DM2's eight, BMX XXX's eight");
+            // The fit table is measured (tools/modding/stock_fit.py measure)
+            // with the converter as it is: a change to collection/levels
+            // without a new measure fails here.
+            const std::filesystem::path levelsDir = std::filesystem::path(ZX_TEST_RESOURCES_DIR).parent_path() / "levels";
+            t.Equals(levelSourcesDigest(levelsDir), std::string(stockFitDigest()),
+                     "collection/stock_fit.inc was measured with these converter sources (else: tools/modding/stock_fit.py measure)");
+            t.Equals(stockFitPairs(), size_t(50), "every level measured for both other games' players");
+            // A level and each player: its own game's when the game's free
+            // play starts it, another's by the table; the left-out table
+            // first.
+            size_t listed = 0, leftOut = 0;
+            for (const StockLevel &level : stockLevels())
+                for (const char *player : {"ai", "dm2", "bmx"})
+                {
+                    const StockListing listing = stockListing(level, player);
+                    (listing.listed ? listed : leftOut) += 1;
+                    t.IsTrue(listing.listed == listing.why.empty(), std::string(level.game) + "/" + level.folder + " for " + player +
+                                                                        ": listed, or left out with why");
+                }
+            t.Equals(listed + leftOut, size_t(75), "every level and player has an answer");
+            const auto level = [](const char *game, const char *folder)
+            {
+                for (const StockLevel &each : stockLevels())
+                    if (std::string(each.game) == game && std::string(each.folder) == folder)
+                        return each;
+                return StockLevel{"", "", ""};
+            };
+            t.IsTrue(!stockListing(level("ai", "TUT"), "dm2").listed && !stockListing(level("ai", "TUT"), "bmx").listed &&
+                         !stockListing(level("ai", "TUT"), "ai").listed,
+                     "AI's Tutorial is listed for nobody");
+            t.IsTrue(!stockListing(level("ai", "ZOO"), "dm2").listed && !stockListing(level("ai", "ZOO"), "bmx").listed &&
+                         !stockListing(level("ai", "ZOO"), "ai").listed,
+                     "AI's Zoo: over the other games' budgets, and not in its own free skate");
+            t.IsTrue(stockListing(level("ai", "MOVIE"), "ai").listed && stockListing(level("ai", "MUSEUM"), "ai").listed &&
+                         stockListing(level("dm2", "AIRPORT"), "dm2").listed && stockListing(level("bmx", "CMP_ROOT"), "bmx").listed,
+                     "a game's own free play levels are listed for its own player");
+            t.IsTrue(stockListing(level("dm2", "WOODWARD"), "ai").listed && stockListing(level("dm2", "WOODWARD"), "bmx").listed &&
+                         stockListing(level("bmx", "CHL_MULY"), "ai").listed && stockListing(level("bmx", "CHL_MULY"), "dm2").listed,
+                     "the first level of DM2 and of BMX XXX fits both other players");
+
+            // The levels of the games set up, read from their disc folders
+            // in place: one whose GEO is not there is not a map.
+            TempDir dir;
+            const std::filesystem::path disc = dir.path / "games" / "dm2" / "disc";
+            std::filesystem::create_directories(disc / "ASSETS" / "LEVELS" / "WOODWARD");
+            std::filesystem::create_directories(disc / "assets" / "levels" / "airport");
+            std::ofstream(disc / "ASSETS" / "LEVELS" / "WOODWARD" / "WOODWARD.GEO") << "geo";
+            std::ofstream(disc / "assets" / "levels" / "airport" / "airport.geo") << "geo";
+            const std::vector<CustomMap> none = listStockMaps({});
+            const std::vector<CustomMap> stock = listStockMaps({{"dm2", disc}});
+            t.IsTrue(none.empty(), "no game set up: no stock level");
+            t.Equals(stock.size(), size_t(2), "the two levels whose GEO the folder has (any case)");
+            if (stock.size() == 2)
+            {
+                t.IsTrue(stock[0].stock && stock[0].name == "Woodward Camp" && stock[0].game == "dm2" && stock[0].slot == "WOODWARD" &&
+                             stock[0].where == "dm2/WOODWARD" && stock[0].folder == disc && stock[1].name == "Airport Garage",
+                         "each under its game's own name, its folder the game's disc folder");
+                // Its own game's player starts the level itself; another
+                // game's gets it converted into its first slot that starts.
+                const SlotStartable noEstate = [](const MapSlot &slot) { return slot.need != Need::Estate; };
+                t.IsTrue(mapSlotFor(stock[0], "dm2") == mapSlot("dm2", "WOODWARD") && !mapNeedsConversion(stock[0], *mapSlot("dm2", "WOODWARD")) &&
+                             !mapReadsFolder(stock[0], *mapSlot("dm2", "WOODWARD")),
+                         "DM2's own level for DM2's player: its own row, nothing converted, no folder read over the disc");
+                t.IsTrue(mapSlotFor(stock[1], "bmx") == mapSlot("bmx", "CHL_MULY") && mapNeedsConversion(stock[1], *mapSlot("bmx", "CHL_MULY")) &&
+                             mapSlotFor(stock[1], "ai") == mapSlot("ai", "TUT") && mapSlotFor(stock[1], "ai", noEstate) == mapSlot("ai", "MOVIE"),
+                         "another game's player: converted into its first slot the setup starts");
+            }
+            CustomMap civic;
+            civic.stock = true;
+            civic.game = "ai";
+            civic.slot = "CIVIC";
+            t.IsTrue(mapSlotFor(civic, "ai") == mapSlot("ai", "CIVIC") && std::string(mapSlot("ai", "CIVIC")->startLevel) == "1" &&
+                         !mapSlot("ai", "CIVIC")->lent && mapSlotFor(civic, "dm2") == mapSlot("dm2", "WOODWARD"),
+                     "AI's Civic Center for AI's skater: free skate's second entry, a level lent to no map");
+
+            // The rider the start gives the player: the game's own first
+            // choice until the map page's row is set, then the last pick,
+            // a game a line.
+            const std::filesystem::path picks = dir.path / kFreeplayPicksFile;
+            t.IsTrue(freeplayRiders("ai").size() == 12 && freeplayRiders("dm2").size() == 14 && freeplayRiders("bmx").size() == 12 &&
+                         freeplayRiders("xyz").empty(),
+                     "the riders every save has open: AI's twelve, DM2's fourteen, BMX XXX's twelve");
+            t.IsTrue(freeplayRider(picks, "ai") == 1 && freeplayRider(picks, "dm2") == 0 && freeplayRider(picks, "bmx") == 0,
+                     "no pick yet: Chris Edwards, Dave Mirra, Twan");
+            t.IsTrue(setFreeplayRider(picks, "ai", 7) && setFreeplayRider(picks, "bmx", 3) && setFreeplayRider(picks, "ai", 11),
+                     "picks kept");
+            t.IsTrue(freeplayRider(picks, "ai") == 11 && freeplayRider(picks, "bmx") == 3 && freeplayRider(picks, "dm2") == 0,
+                     "the last pick of each player type, the others' untouched");
+            std::ofstream(picks) << "ai.rider = 40\nbmx.rider = x\n";
+            t.IsTrue(freeplayRider(picks, "ai") == 1 && freeplayRider(picks, "bmx") == 0, "a pick the row does not offer: the default");
+            t.IsTrue(std::string(freeplayRiderWord("ai")) == "Skater" && std::string(freeplayRiderWord("dm2")) == "Rider",
+                     "the row's label");
+            // The tile's new default is applied once: the mark is kept
+            // beside the picks, which stay.
+            const std::filesystem::path marks = dir.path / "marks.ini";
+            t.IsTrue(!freeplayTileDefaultApplied(marks) && setFreeplayRider(marks, "dm2", 5) && !freeplayTileDefaultApplied(marks),
+                     "no mark in a new file, nor in one with picks only");
+            t.IsTrue(markFreeplayTileDefaultApplied(marks) && freeplayTileDefaultApplied(marks) && freeplayRider(marks, "dm2") == 5 &&
+                         setFreeplayRider(marks, "dm2", 6) && freeplayTileDefaultApplied(marks) && freeplayRider(marks, "dm2") == 6,
+                     "the mark set once and kept through later picks");
         });
 
         tc.Run("custom maps: no boot but a map's own reads its folder, whatever its on/off state", [](TestCase &t)
@@ -1860,6 +2177,98 @@ void register_app_support_tests()
             const Seen again = seen(lv::convertModel(back, lv::Engine::Zge4), lv::Engine::Zge4, "ASSETS/LEVELS/CHL_MULY/CHL_MULY.");
             t.IsTrue(again.faceWords.count(gap) && again.edgeWords.count(0x00C0FFEEu) && !again.points.count(lesson),
                      "AI's map made into BMX XXX's files: the words kept, the lesson point left out");
+        });
+
+        tc.Run("custom maps: the made-up level's files are the Python converters', byte for byte", [](TestCase &t)
+        {
+            namespace lv = zx::app::levels;
+            // tools/modding/made_up_level.py writes the file and says what its
+            // lines are; level_parity_test.py holds the Python converters to it.
+            std::ifstream in(std::filesystem::path(ZX_TEST_RESOURCES_DIR) / ".." / ".." / "tests" / "src" / "made_up_level.txt");
+            struct Made
+            {
+                std::string game, to, path, sha256;
+                size_t size = 0;
+            };
+            std::map<std::string, lv::LevelFiles> levels;
+            std::map<std::pair<std::string, std::string>, size_t> sizes;
+            std::vector<Made> made;
+            std::string line, game, ext, name;
+            uint32_t bits = 0;
+            int held = 0;
+            while (std::getline(in, line))
+            {
+                std::istringstream words(line);
+                std::string word;
+                words >> word;
+                if (line[0] == ' ')
+                {
+                    static const std::string kDigits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    for (const char c : word)
+                    {
+                        const size_t digit = kDigits.find(c);
+                        if (digit == std::string::npos)
+                            break; // the '=' at a file's end
+                        bits = bits << 6 | static_cast<uint32_t>(digit);
+                        held += 6;
+                        if (held >= 8)
+                        {
+                            held -= 8;
+                            levels[game][ext].push_back(static_cast<uint8_t>(bits >> held));
+                        }
+                    }
+                }
+                else if (word == "level")
+                    words >> game >> name;
+                else if (word == "file")
+                {
+                    words >> ext;
+                    words >> sizes[{game, ext}];
+                    held = 0;
+                }
+                else if (word == "made")
+                {
+                    Made m;
+                    words >> m.game >> m.to >> m.path >> m.size >> m.sha256;
+                    made.push_back(m);
+                }
+            }
+            bool whole = levels.size() == 3 && sizes.size() == 15 && !made.empty();
+            for (const auto &[key, size] : sizes)
+                whole = whole && levels[key.first][key.second].size() == size;
+            t.IsTrue(whole, "made_up_level.txt read: three levels of five files, and what is made of them");
+            if (!whole)
+                return;
+
+            const std::map<std::string, lv::Engine> engines = {{"ai", lv::Engine::Zge3}, {"dm2", lv::Engine::Zge2}, {"bmx", lv::Engine::Zge4}};
+            for (const auto &[from, files] : levels)
+                for (const auto &[to, engine] : engines)
+                {
+                    if (from == to)
+                        continue;
+                    lv::Converted converted;
+                    try
+                    {
+                        converted = lv::convertModel(lv::exportLevel(engines.at(from), files), engine);
+                    }
+                    catch (const lv::LevelError &e)
+                    {
+                        t.Fail(from + " to " + to + ": " + e.what());
+                        continue;
+                    }
+                    size_t expected = 0;
+                    for (const Made &m : made)
+                    {
+                        if (m.game != from || m.to != to)
+                            continue;
+                        ++expected;
+                        const auto file = converted.files.find(m.path);
+                        t.IsTrue(file != converted.files.end() && file->second.size() == m.size &&
+                                     sha256Hex(file->second.data(), file->second.size()) == m.sha256,
+                                 from + " to " + to + ": " + m.path + " is the Python converter's");
+                    }
+                    t.IsTrue(expected > 0 && converted.files.size() == expected, from + " to " + to + ": the same files, no other");
+                }
         });
 
         tc.Run("settings: [mods] keeps the mods switched off, by their folders' names", [](TestCase &t)

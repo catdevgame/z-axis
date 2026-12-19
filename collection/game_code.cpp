@@ -12,7 +12,9 @@
 #include <cctype>
 #include <cstdlib>
 #include <atomic>
+#include <chrono>
 #include <fstream>
+#include <iostream>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -697,13 +699,25 @@ namespace zx::app
             return false;
         const GameCodeRequest request = setupRequest(tools, game, discFolder, gameDir);
         std::error_code ec;
-        if (std::filesystem::exists(gameCodeFile(tools, request), ec))
+        // (the log says which it was, made here or there already, and how long the making took: a first run's test
+        // reads it, as one that found the code made before compiled nothing)
+        const std::filesystem::path file = gameCodeFile(tools, request);
+        if (std::filesystem::exists(file, ec))
+        {
+            std::cout << "[game-code] " << game.id << ": kept, made before: " << file.string() << std::endl;
             return !progress || progress({name(), "", 1, 1});
+        }
         std::filesystem::create_directories(request.cache, ec);
+        const auto t0 = std::chrono::steady_clock::now();
         // (each of the build's steps as the setup shows a step: its name, the build's own step as the file line)
-        return makeGameCode(tools, request, [&](const GameCodeProgress &p)
+        const bool made = makeGameCode(tools, request, [&](const GameCodeProgress &p)
         {
             return !progress || progress({name(), p.step, p.done, p.total});
         }, error);
+        if (made)
+            std::cout << "[game-code] " << game.id << ": made in "
+                      << std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count()
+                      << " s: " << file.string() << std::endl;
+        return made;
     }
 }

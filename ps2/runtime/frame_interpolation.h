@@ -26,6 +26,7 @@
 // delay's (lag), and the game's frames made and pushed out unshown.
 
 #include "gs/gs_frontend.h"
+#include "gs/gs_display_clock.h"
 #include "gs/gs_interpolate.h"
 
 #include <chrono>
@@ -61,6 +62,8 @@ namespace zx
         uint64_t m_between = 0;
         uint64_t m_skips[kSkips]{};
         gs_interpolate::FrameLag m_lag;   // the renderer's frames after their vblanks, for the delay
+        gs_interpolate::DisplayTime m_displayTime; // (the display times never go back)
+        float m_lastT = 0.0f; // the last picture between's place (the log's, when the renderer gives it again)
         uint64_t m_lastMeasuredFrame = 0; // the newest frame whose lag was measured
         bool m_modeReported = false;      // the display mode's refresh logged (once)
         std::vector<double> m_frameLagMs, m_makingMs; // each frame's own lag and the time making it took, ms

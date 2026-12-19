@@ -2,6 +2,8 @@
 // DM2's records (ZGE2) in a FREERIDE level row's slot (WOODWARD, Woodward
 // Camp's), the level's files replaced. Ported from the tooling's
 // dm2_level_convert.py convert --level WOODWARD (the reference).
+#include "collection/levels/rounding.h"
+
 #include "converter.h"
 
 #include "collection/levels/text.h"
@@ -48,7 +50,7 @@ namespace zx::app::levels
         // DM2's sky: part flags 0 (a sky node's rigid part is the sky), the
         // stock panorama's instance 0x33 without the collides bit; no fog
         // planes; the park's far clip 500 m.
-        const SkyForm kDm2Sky = {0, 0x31, 0, 240.0, 360.0, 500.0, &dm2GlobalsTags};
+        const SkyForm kDm2Sky = {0, 0x31, 0, 240.0, 360.0, 500.0, &dm2GlobalsTags, 0.0, 0.0};
 
         // DM2's props: the class data the type word alone; the instance's tag
         // word 1 its object sound (startObjectSound: 1 to 16, 0 none;
@@ -56,6 +58,9 @@ namespace zx::app::levels
         // none: DM2's sounds are numbered samples of the level's bank, and no
         // other game's prop says which.
         const DynamicsForm kDm2Dynamics = {Engine::Zge2, 0x23, {}, Bytes(8, 0)};
+
+        constexpr double kSpawnDrop = 3.0;   // (DM2 looks 4 m down; its own spawns are within 1.8)
+        constexpr double kSpawnHeight = 1.0;
 
         Chunk dm2Material(const std::string &texture, bool twoSided, const std::optional<Bytes> &layer)
         {
@@ -128,10 +133,7 @@ namespace zx::app::levels
             GeoObject geoObject(const Piece &piece, uint32_t objectId) override
             {
                 const uint32_t partId = objectId + 1;
-                std::set<int> surfaceSet;
-                for (const auto &f : piece.faces)
-                    surfaceSet.insert(f[0]);
-                const std::vector<int> surfaces(surfaceSet.begin(), surfaceSet.end());
+                const std::vector<int> surfaces = surfacesOf(piece);
                 std::map<int, int> local;
                 for (size_t i = 0; i < surfaces.size(); ++i)
                     local[surfaces[i]] = static_cast<int>(i);
@@ -141,7 +143,7 @@ namespace zx::app::levels
                 for (const auto &f : piece.faces)
                 {
                     const Surface &s = m_surfaces[static_cast<size_t>(f[0])];
-                    part.faces.push_back(Face::make(local[f[0]], f[1], f[2], f[3], piece.collides, s.facesTwoSided || s.twoSided));
+                    part.faces.push_back(Face::make(local[f[0]], f[1], f[2], f[3], piece.collides && !s.loose, s.facesTwoSided || s.twoSided));
                 }
                 for (int s : surfaces)
                 {
@@ -237,15 +239,12 @@ namespace zx::app::levels
                     Part &part = obj.parts[0].part;
                     std::vector<Vec3> world;
                     for (const Vec3 &p : part.positions)
-                    {
-                        const Vec3 t = quatRotate(inst.rotation, p);
-                        world.push_back({t[0] + inst.position[0], t[1] + inst.position[1], t[2] + inst.position[2]});
-                    }
+                        world.push_back(inst.world(p));
                     TagBuffer buffer;
                     buffer.indices.assign(3 * part.faces.size(), -1);
                     std::map<std::pair<int, uint32_t>, int> indexOf; // (link kind, tag word) -> record
                     for (size_t f = 0; f < part.faces.size(); ++f)
-                        for (size_t k = 0; k < 3; ++k)
+                        for (size_t k = 0; k < 3 && (part.faces[f].flags & Face::kCollides); ++k)
                         {
                             const Vec3 &a = world[part.faces[f].vertices[k]], &b = world[part.faces[f].vertices[(k + 1) % 3]];
                             const EdgeMark *mark = nullptr;
@@ -278,8 +277,25 @@ namespace zx::app::levels
                 }
             }
 
+            // Each spawn more than kSpawnDrop above its floor put kSpawnHeight
+            // above it: DM2 starts a rider on a face within 4 m below the
+            // spawn, else at another spawn (games/dm2/rider/physics/
+            // respawn.cpp spawnFaceFits), where AI and BMX XXX drop the player
+            // from any height (Industrial's start is 11 m up).
+            void lowerSpawns()
+            {
+                const std::vector<Floor> under = floors();
+                for (Spawn &spawn : spawns)
+                    if (const std::optional<double> y = floorBelow(under, spawn.position); y && *y - spawn.position[1] > kSpawnDrop)
+                    {
+                        report.did("spawn " + spawn.name + " was above its floor: lowered to it");
+                        spawn.position[1] = *y - kSpawnHeight;
+                    }
+            }
+
             SceneData sceneData() override
             {
+                lowerSpawns();
                 SceneData dat;
                 dat.points = spawnAndCameraPoints();
                 if (m_globals)

@@ -95,6 +95,16 @@ class GeoHeader:
         return struct.pack("<3f3fI", *self.bounds_min, *self.bounds_max, self.id) + c_field(self.name, 32) + struct.pack("<I", self.name_hash)
 
 
+def mirror(p):
+    """A point or a direction mirrored in x."""
+    return (-float(p[0]), float(p[1]), float(p[2]))
+
+
+def mirror_turn(q):
+    """The turn that does after a mirroring in x what q does before it, and back."""
+    return (float(q[0]), -float(q[1]), -float(q[2]), float(q[3]))
+
+
 @dataclass
 class Face:
     """A TGFP record (8 bytes; zge::Face): flags (low byte the material, bits 8-11 the vertex count 3,
@@ -133,6 +143,7 @@ class StripGroup:
 
     FLIPPED = 0x4000
     NO_TRIANGLE = 0x8000
+    VERTEX = 0x3FFF
     GROUP_ENTRIES = 60
 
     @staticmethod
@@ -709,6 +720,7 @@ class Instance:
 
     SIZE = 0x70
     COLLIDES = 0x2
+    MIRRORED = 0x400     # its matrix's world x negated (engine/zge/scene/geometry_nodes.cpp)
     NO_COLLISION = 0x10
 
     @staticmethod
@@ -735,6 +747,19 @@ class Instance:
         if self.tags is not None:
             kids.append(Chunk(b"TGIT", self.tags))
         return Chunk(b"TGIN", kids=kids)
+
+    def world(self, p):
+        """A point of its object in the world (its parent's space)."""
+        turned = L.quat_rotate(mirror_turn(self.rotation), mirror(p)) if self.flags & self.MIRRORED else L.quat_rotate(self.rotation, p)
+        return tuple(a + b for a, b in zip(turned, self.position))
+
+    def set_mirrored(self, geometry):
+        """It mirrored: it was made with the turn after the mirroring (mirror_turn of the one it is written with)."""
+        low, high = geometry.header.bounds_min, geometry.header.bounds_max
+        self.rotation, self.flags = mirror_turn(self.rotation), self.flags | self.MIRRORED
+        corners = [self.world((x, y, z)) for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])]
+        self.world_min = tuple(min(w[a] for w in corners) for a in range(3))
+        self.world_max = tuple(max(w[a] for w in corners) for a in range(3))
 
     @staticmethod
     def make(name, geometry, position, rotation=(0.0, 0.0, 0.0, 1.0), instance_id=0, collides=True, tags=None):

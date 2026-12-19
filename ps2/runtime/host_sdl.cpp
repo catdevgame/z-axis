@@ -1,11 +1,13 @@
 #include "host_backend.h"
 #include "host_sdl.h"
+#include "gs/gs_gpu_formats.h"
 #include "gs/gs_gpu_texture_check.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include "runtime/acquire_poll.h"
 #include "runtime/frame_trace.h"
 #include "runtime/host_window_place.h"
 #include <cmath>
@@ -235,6 +237,25 @@ namespace
             std::vector<SDL_FingerID> fingers; // a touch screen's fingers that went down over it
             std::vector<ps2_host::OverlayPointerEvent> events;
         } pictureOverlay;
+        ps2_host::DisplayWaitHooks displayWait; // setDisplayWaitHooks
+    };
+
+    // One wait of the window loop on the display, told to setDisplayWaitHooks' hooks.
+    struct DisplayWait
+    {
+        const ps2_host::DisplayWaitHooks &hooks;
+        explicit DisplayWait(const ps2_host::DisplayWaitHooks &h) : hooks(h)
+        {
+            if (hooks.begin)
+                hooks.begin();
+        }
+        ~DisplayWait()
+        {
+            if (hooks.end)
+                hooks.end();
+        }
+        DisplayWait(const DisplayWait &) = delete;
+        DisplayWait &operator=(const DisplayWait &) = delete;
     };
 
     Host &host()
@@ -982,6 +1003,17 @@ namespace
         return n;
     }
 
+    // ZX_PRESENT_HZ=<n> with ZX_PRESENT_OFFSCREEN=1 (ps2_host's timedOffscreen, below: the window loop timed and
+    // nothing shown): the window is never shown and takes no focus (on the Mac no Dock icon either). The pictures
+    // stay on the window's GPU device, so pictures between frames are made as with a window, on a screen someone
+    // else is using.
+    bool hiddenTimedWindow()
+    {
+        const char *hz = std::getenv("ZX_PRESENT_HZ");
+        const char *off = std::getenv("ZX_PRESENT_OFFSCREEN");
+        return hz && hz[0] && off && off[0] == '1';
+    }
+
     bool createWindow(Host &h, const char *title, const ps2_host::WindowOptions &options)
     {
         SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN;
@@ -1013,7 +1045,8 @@ namespace
         if (!h.vsync)
             ps2_host::setVsync(false);
         h.swapFormat = SDL_GetGPUSwapchainTextureFormat(h.gpu, h.window);
-        SDL_ShowWindow(h.window);
+        if (!hiddenTimedWindow())
+            SDL_ShowWindow(h.window);
         std::fprintf(stderr, "[host] SDL %d.%d.%d, video %s, GPU %s\n", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()),
                      SDL_VERSIONNUM_MINOR(SDL_GetVersion()), SDL_VERSIONNUM_MICRO(SDL_GetVersion()),
                      SDL_GetCurrentVideoDriver(), SDL_GetGPUDeviceDriver(h.gpu));
@@ -1056,6 +1089,10 @@ namespace ps2_host
         SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "0");
 #endif
         SDL_SetAppMetadata(title, nullptr, nullptr);
+#ifdef SDL_PLATFORM_MACOS
+        if (hiddenTimedWindow())
+            SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1"); // (no Dock icon, never the active app)
+#endif
         if (!SDL_Init(options.headless ? SDL_INIT_GAMEPAD : SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
         {
             std::fprintf(stderr, "[host] SDL_Init failed: %s\n", SDL_GetError());
@@ -1329,6 +1366,7 @@ namespace ps2_host
         h.input.mouseMoved = false;
         h.input.dropped.clear();
         h.input.touched = false;
+        h.input.back = false;
         updateVirtualPads();
         SDL_Event event;
         while (SDL_PollEvent(&event))
@@ -1348,6 +1386,15 @@ namespace ps2_host
             case SDL_EVENT_KEY_DOWN:
                 if (!event.key.repeat && event.key.scancode < SDL_SCANCODE_COUNT)
                     setCode(h.input.pressed, kKeys.code[event.key.scancode]);
+#if defined(__ANDROID__)
+                // Back, the key or the gesture (a gamepad's B never comes
+                // here: platform/android/README.md "The Back key").
+                if (!event.key.repeat && event.key.scancode == SDL_SCANCODE_AC_BACK)
+                {
+                    h.input.back = true;
+                    setCode(h.input.pressed, kKeys.code[SDL_SCANCODE_ESCAPE]);
+                }
+#endif
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (const int index = mouseIndex(event.button.button); index >= 0)
@@ -1624,6 +1671,13 @@ namespace ps2_host
             SDL_GetWindowSize(window, &width, &height);
     }
 
+    void leaveToSystem()
+    {
+#if defined(__ANDROID__)
+        SDL_SendAndroidBackButton();
+#endif
+    }
+
     bool keyDown(int code)
     {
         return code > 0 && code < hi::kHostCodeCount && host().input.held.test(static_cast<size_t>(code));
@@ -1689,6 +1743,41 @@ namespace ps2_host
             std::this_thread::sleep_until(next);
     }
 
+    // The swapchain's picture asked for without SDL's wait and again after a short sleep until it is there
+    // (runtime/acquire_poll.h: Direct3D 12 with VSync at a fixed refresh, where SDL's waiting acquire holds the lock
+    // every submit takes for most of each refresh). False when this window does not ask that way; otherwise
+    // *swapchain is the picture, or still null after kGiveUpNs or an error: the caller's waiting acquire is next,
+    // inside the same DisplayWait, so the display wait hooks see one wait from the first ask to the picture.
+    static bool pollSwapchainTexture(Host &h, SDL_GPUCommandBuffer *commands, SDL_GPUTexture **swapchain, uint32_t *width,
+                                     uint32_t *height, bool *acquired)
+    {
+        static const int64_t sleepNs = zx::acquire_poll::sleepNs(std::getenv("ZX_ACQUIRE_POLL"));
+        const bool polled =
+            zx::acquire_poll::wanted(h.d3d12, h.vsync, h.variableRefresh || h.variableRefreshAsked, h.interpolatedPresents, sleepNs);
+        if (h.d3d12)
+        {
+            // (which way, at its first use and at each change: VSync and Variable Refresh are settings)
+            static int logged = -1;
+            if (logged != (polled ? 1 : 0))
+            {
+                logged = polled ? 1 : 0;
+                if (polled)
+                    std::fprintf(stderr, "[host] swapchain picture: asked without waiting, every %lld us (Direct3D 12, VSync at a fixed refresh)\n",
+                                 static_cast<long long>(sleepNs / 1000));
+                else
+                    std::fprintf(stderr, "[host] swapchain picture: SDL's waiting acquire\n");
+            }
+        }
+        if (!polled)
+            return false;
+        using Clock = std::chrono::steady_clock;
+        const Clock::time_point until = Clock::now() + std::chrono::nanoseconds(zx::acquire_poll::kGiveUpNs);
+        while ((*acquired = SDL_AcquireGPUSwapchainTexture(commands, h.window, swapchain, width, height)) && !*swapchain &&
+               Clock::now() < until)
+            SDL_DelayNS(static_cast<Uint64>(sleepNs));
+        return true;
+    }
+
     void waitForRefresh()
     {
         Host &h = host();
@@ -1702,6 +1791,7 @@ namespace ps2_host
         bool acquired = false;
         {
             zx::ftrace::Scope traceAcquire(zx::ftrace::kUser1, zx::ftrace::kUser1 + 100);
+            DisplayWait wait(h.displayWait);
             // Interpolating on Direct3D 12: SDL waits for the swapchain's oldest picture holding the lock every
             // submit takes (SDL 3.4's D3D12_WaitForFences), most of a refresh at a fixed rate, and the GS worker's
             // frames, held at their submit and fence waits, were made only after the latch, a refresh later than
@@ -1715,6 +1805,8 @@ namespace ps2_host
                        !swapchain && Clock::now() < until)
                     SDL_DelayNS(200'000);
             }
+            else
+                pollSwapchainTexture(h, commands, &swapchain, &swapWidth, &swapHeight, &acquired);
             if (!swapchain)
                 acquired = SDL_WaitAndAcquireGPUSwapchainTexture(commands, h.window, &swapchain, &swapWidth, &swapHeight);
         }
@@ -1810,7 +1902,10 @@ namespace ps2_host
         if (!early)
         {
             zx::ftrace::Scope traceAcquire(zx::ftrace::kUser1, zx::ftrace::kUser1 + 100);
-            acquired = SDL_WaitAndAcquireGPUSwapchainTexture(commands, h.window, &swapchain, &swapWidth, &swapHeight);
+            DisplayWait wait(h.displayWait);
+            pollSwapchainTexture(h, commands, &swapchain, &swapWidth, &swapHeight, &acquired);
+            if (!swapchain)
+                acquired = SDL_WaitAndAcquireGPUSwapchainTexture(commands, h.window, &swapchain, &swapWidth, &swapHeight);
         }
         h.nextSwapchain = nullptr;
         h.nextAcquired = false;
@@ -1911,6 +2006,7 @@ namespace ps2_host
         }
         {
             zx::ftrace::Scope traceSubmit(zx::ftrace::kGpuSubmitBegin, zx::ftrace::kGpuSubmitEnd);
+            DisplayWait wait(h.displayWait);
             SDL_SubmitGPUCommandBuffer(commands);
         }
 
@@ -2287,14 +2383,21 @@ namespace ps2_host
     SDL_GPUDevice *createGpuDevice(SDL_GPUShaderFormat formats, bool debug, bool &clipDistance)
     {
         clipDistance = true;
-        if (SDL_GPUDevice *device = SDL_CreateGPUDevice(formats, debug, nullptr))
-            return device;
-        if (!(formats & SDL_GPU_SHADERFORMAT_SPIRV))
-            return nullptr;
+        // ZX_GPU_BARE=1 (gs/gs_gpu_formats.h): the device every GPU gets as a Vulkan GPU without
+        // shaderClipDistance does, with no first try (Metal and Direct3D 12 know no such feature: theirs is
+        // the usual one).
+        const bool bare = zx::gs_gpu::bareGpuAsked() && (formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0;
+        if (!bare)
+        {
+            if (SDL_GPUDevice *device = SDL_CreateGPUDevice(formats, debug, nullptr))
+                return device;
+            if (!(formats & SDL_GPU_SHADERFORMAT_SPIRV))
+                return nullptr;
+        }
         // Vulkan: SDL asks every GPU for shaderClipDistance unless told not to, and makes no device on one
         // without it. The same device again, without that one feature (the error stays the first try's
         // when this one fails too).
-        const std::string firstError = SDL_GetError();
+        const std::string firstError = bare ? std::string() : SDL_GetError();
         const SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_PRIVATE_BOOLEAN,
@@ -2313,13 +2416,24 @@ namespace ps2_host
         SDL_DestroyProperties(props);
         if (!device)
         {
+            if (bare)
+                return nullptr;
             std::fprintf(stderr, "[host] no GPU device without clip distances either: %s\n", SDL_GetError());
             SDL_SetError("%s", firstError.c_str());
             return nullptr;
         }
+        const char *driver = SDL_GetGPUDeviceDriver(device);
+        if (bare && (!driver || std::strcmp(driver, "vulkan") != 0))
+        {
+            std::fprintf(stderr, "[host] ZX_GPU_BARE: %s has no clip distance feature to leave out: its usual device\n",
+                         driver ? driver : "the driver");
+            return device;
+        }
         clipDistance = false;
-        std::fprintf(stderr, "[host] the GPU has no clip distances (%s): its device is made without them\n",
-                     SDL_GetGPUDeviceDriver(device));
+        if (bare)
+            std::fprintf(stderr, "[host] ZX_GPU_BARE: the device is made without clip distances (%s)\n", driver);
+        else
+            std::fprintf(stderr, "[host] the GPU has no clip distances (%s): its device is made without them\n", driver);
         return device;
     }
 
@@ -2364,6 +2478,11 @@ namespace ps2_host
     void setOverlay(Overlay overlay)
     {
         host().overlay = std::move(overlay);
+    }
+
+    void setDisplayWaitHooks(DisplayWaitHooks hooks)
+    {
+        host().displayWait = hooks;
     }
 
     SDL_FRect shownPicture()

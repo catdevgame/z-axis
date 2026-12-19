@@ -3,6 +3,9 @@
 # FOLDER-KEY (KEY: generated_key.py over every game's config, the set's key), unless it is there already; prints the
 # folder. Made aside (FOLDER-<key>.making) and
 # renamed: a folder of that name is always whole. The config's output path is replaced by the folder's.
+# The recompiler's log is kept beside the folder (FOLDER-KEY.recompile.log), not in it: the folder is then what its
+# .ps2recomp-manifest lists, which the recompiler writes last, and platform/mac/make-app.sh keys it by the manifest
+# and reads no file (a log moved in after the manifest made every build hash the folder's 27,000 files).
 set -e
 RECOMP=$1; CONFIG=$2; BASE=$3; KEY=$4
 [[ -x $RECOMP && -f $CONFIG && -n $BASE && $KEY =~ '^[0-9a-f]+$' ]] || { echo "usage: make-generated.sh RECOMP CONFIG FOLDER KEY" >&2; exit 2; }
@@ -26,6 +29,6 @@ open(dst, 'w', encoding='utf-8').write(text)
 PY
 $RECOMP $CFG > $TMP.log 2>&1 || { echo "make-generated.sh: $RECOMP failed (log $TMP.log)" >&2; exit 1; }
 rm -f $CFG
-mv $TMP.log $TMP/recompile.log
+mv $TMP.log $OUT.recompile.log
 mv $TMP $OUT
 echo $OUT

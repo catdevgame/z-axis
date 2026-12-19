@@ -23,12 +23,32 @@ you have not added, the readable code, or something the platform lacks (a second
 (`collection/offered.h`).
 
 The collection menu has its own Settings page for what spans the games: the window and sound rows every game shares,
-the games' discs (Settings > Games), Mods, Save Profiles (each game's careers: Save Profile picks the one it plays
-from its next start, New Save Profile starts another, Copy Save Profile copies the chosen one's save and time played),
+the games' discs and, on Windows, where your files are kept (Settings > Games: Keep Files, below), Mods, Save Profiles (each game's careers: Save Profile picks the one it plays
+from its next start, New Save Profile starts another, Import a PS2 Save brings one in from a console or PCSX2, Copy
+Save Profile copies the chosen one's save and time played; below, "Saves from elsewhere"),
 Record Play and its Recordings, Custom Freeplay, the menu's intro movie and music, and last Check for Updates and
 Roll Back Update (the app's own update and the version it replaced: README.md "Updates"). Settings > Recordings lists
 every game's recordings with their level, date and length. Choosing one plays it back exactly as it was played, from
 the saves it was recorded with, which stay apart from yours (docs/CONTROLS.md "Watching a recording").
+
+### Saves from elsewhere, and everything unlocked
+
+- **A PS2 save** (your console's, or PCSX2's): Settings > Save Profiles > Import a PS2 Save, under the game it is for,
+  at any time. It reads a PCSX2 memory card (`.ps2`: it offers the one in PCSX2's usual folder that holds a save of
+  the game, or you choose a file) and one save's file as the save tools write them: `.psu` (EMS, uLaunchELF), `.max`
+  (Action Replay MAX) and `.cbs` (CodeBreaker). The save becomes the career of the profile the game plays next when
+  that profile has no save yet; otherwise it goes into a new profile (Career 2, ...), which is then the one chosen. No
+  save is ever replaced, and the notice line says which profile it went to. Your card or file stays as it is. Only
+  saves of the US discs can be read (SLUS-20327, SLUS-20159, SLUS-20415): a game finds its save by a name that
+  starts with its disc's code, so a save of another region's disc is not its save, and the notice says so. The first
+  start of a game that has no save asks once about a PCSX2 card it finds; this row is the same import afterwards.
+- **This app's own saves**, to or from another device: Settings > Games > Saves and Settings, Export to a File and
+  Import From a File. Import From a File reads only a file Export to a File wrote, not a PS2 save.
+- **Everything unlocked**: each game's Save Profile offers Everything Unlocked last. It is a career of its own, a save
+  the game itself wrote after its Unlock Everything, so choosing it changes none of your careers; Copy Save Profile
+  makes a copy to play on. Dave Mirra BMX 2's is all of the PS2 game: the two Xbox levels an extras disc adds keep
+  their own progress beside each save and start locked in it. To open everything in a career of yours instead: in
+  the game, Settings > Gameplay > CHEATS > Unlock Everything (below).
 
 ## The sections
 
@@ -45,7 +65,8 @@ pieces the bottom screen shows are left off the top screen while it shows them, 
 clock and the trick line; DM2: the clock, the trick lines and the goal label; BMX XXX: a timed challenge's clock and
 the challenge's display, and the trick lines. The score and the other pieces stay).
 
-**Graphics**: Renderer (GPU, CPU), Resolution (Native, 2x, 3x, 4x: 3x by default on Mac and Windows, 2x on Android),
+**Graphics**: Renderer (GPU, CPU), Resolution (Native, 2x, 3x, 4x: 3x by default on Mac and Windows, 2x on Android,
+where 2x with Full Height on is 2 wide by 3 high, 1280x672, not 1280x896: a handheld's GPU holds 60 there),
 Full Height, the picture quality rows (below: Anti-Aliasing, Texture Filtering, Fog, Shadows, Depth Precision, Depth
 Test, Perspective Correction, Character Lighting), Native Meshes (below), Motion Blur (off, low, original), Draw
 Distance (original, far, farthest). With the game's Xbox disc set up: Xbox Textures in all three games, and in
@@ -81,7 +102,8 @@ docs/CONTROLS.md "Rebinding in the game". Every change is written to `controls.i
   on Crash. Dave Mirra BMX 2's and BMX XXX's Grind Balance Loss and Manual Balance Loss (DM2's file also reads
   `assist.wheelie_balance_loss`).
 - CHEATS: the game's own cheats as switches that leave the saved game alone, and Unlock Everything (two steps,
-  "Sure?" then "Unlocked"; the one row that changes the save). Aggressive Inline: Perfect Grind, Perfect Manual,
+  "Sure?" then "Unlocked"; the one row that changes the save; for a career apart with everything open, the
+  collection menu's Save Profiles has Everything Unlocked: above). Aggressive Inline: Perfect Grind, Perfect Manual,
   Perfect Handplant, Super Spin, Low Gravity Wall Ride, Juice Regeneration, Invulnerability. Dave Mirra BMX 2 and
   BMX XXX: Perfect Grind and Perfect Manual. docs/CHEATS.md has what each does.
 
@@ -117,7 +139,16 @@ setup makes its files once; the game never reads that disc. An app built with `m
 
 ## Where the settings are kept
 
-In the collection's support folder (README "Your discs"):
+In the collection's support folder (README "Your discs"). On Windows the Games page's last row, Keep Files, says where
+that folder is: Your User Folder (`%APPDATA%\Z-Axis Collection`) or Beside the App (`Z-Axis Collection Data` next to
+the program, which a `portable.txt` beside it says). Changing it moves the whole folder (settings, saves, set-up
+games, mods, recordings, logs) and starts the app again; it changes nothing and its help line says why when the app's
+folder cannot be written, the other place already holds files, its drive has no room, or the move would have to go
+through a link (a folder that is a link or junction; a link among your files on the way to another drive). It never
+removes a folder whose files it has not found, each the same, in the other place (README "Where your files are kept":
+what it moves and how it is checked). The row is Windows' only: on a Mac a `portable.txt` beside the app does
+it by hand and moves nothing; Android and an app started by RecompLauncher keep their files where the system and the
+launcher say. In the folder:
 
 - `settings.ini` at its root, what every game shares: `[display]` (window, full screen, scaling, vsync, aspect,
   the frame rate, the map window, Clean Top Screen, Xbox textures, skaters and movies, texture dump), `[graphics]` (renderer,
@@ -392,6 +423,9 @@ PS2's resolution (each box-filtered to its texture's size), so edits show there 
   X8B8G8R8. BC1 holds alpha 0 or 255 alone, not the PS2's 128: an opaque texel becomes 255 (ImageMagick) or vanishes
   (texconv's default alpha threshold, 0.5), so use BC3 or BC7 for the games' pictures. `.xtp` files there load as
   the Xbox pack's do (keyed by the texture's indices and name: Aggressive Inline's).
+- Android: packs and the Xbox textures work on every GPU. One that samples no BC formats (ARM's Mali, in many
+  tablets and phones) gets each block picture decoded when it is first drawn: the same picture, at a PNG's memory
+  on the GPU (4 times BC2, BC3 and BC7, 8 times BC1) and a little later in a level's first frames.
 - Making one: Graphics > Dump Textures, or dump mode (`ZX_TEXTURE_DUMP=<folder>`, docs/DEVTOOLS.md), writes every
   texture the game draws under that name; edit or upscale the files and put them in a pack.
 - Memory: the pictures are read on loader threads when the game starts (all of them while they fit 1 GB on Mac and
@@ -484,14 +518,43 @@ mods it needs. The single-game app has no menu: its `settings.ini` takes the sam
 
 ## Custom Freeplay (Settings > Custom Freeplay)
 
-A fourth tile on the collection menu, off by default (`[general] custom_freeplay` in the collection's root
-`settings.ini`, or the Settings page's Custom Freeplay row; with it off, nothing changes). The tile opens two pages
-in the menu's own look. First the player: the three games' tiles again, an inline skater from Aggressive Inline or a
-BMX rider from Dave Mirra Freestyle BMX 2 or BMX XXX. Then a custom map for that game, from one list of every map,
-each startable by every player. Enter on a map starts the player's game straight into free play on the map: the
-game's own player select comes up first (its own skaters or riders), then the level loads with no more menus. The
-player picks the game, so each game keeps its physics, tricks and camera; the mix is in the menu and in the content
-(docs/CUSTOM-LEVELS.md section 1).
+A fourth tile on the collection menu, on by default and there once a game is set up (`[general] custom_freeplay` in
+the collection's root `settings.ini`, or the Settings page's Custom Freeplay row; with it off, nothing changes). It
+was off by default before 1.5.0, and `settings.ini` cannot tell that old default from an off the player chose, so the
+first start of 1.5.0 turns an off it finds there on, once, and notes it (`tile.on_by_default = applied` in
+`<support>/custom_freeplay.ini`); turned off after that, it stays off. The tile opens two pages in the menu's own
+look. First the player: the tiles of the games set up again, an inline skater from Aggressive Inline or a BMX rider
+from Dave Mirra Freestyle BMX 2 or BMX XXX. Then the level, from one list for that player:
+
+- **Your Maps**: the custom maps installed (below), each startable by every player.
+- **From <game>**: the other set-up games' own levels, each under the name its game shows it by, read from that
+  game's files where they are and converted for this player when the level starts. Only the levels that fit this
+  player's game are listed (below); with no map installed these are the list.
+- **From <the player's own game>**, last: its own free play levels, as on its disc.
+
+Above the levels is a **Skater** (Aggressive Inline) or **Rider** row: who you start every level here as, from the
+game's own names. It lists the ones every save of the game has open (Aggressive Inline's twelve skaters, Dave Mirra
+BMX 2's fourteen riders, BMX XXX's twelve), keeps the last pick per player type (`<support>/custom_freeplay.ini`),
+and starts on the game's own first choice (Chris Edwards, Dave Mirra, Twan). Dave Mirra BMX 2's bike and outfit are
+the ones its save last had for that rider, its trick modifiers the save's.
+
+Enter on a level starts the player's game straight into free play there: no menu of the game's comes up, not its main
+menu, its player select or its level select. The game's own boot still runs first, its logos and intro pressed through
+as fast as they take a press (about 7 seconds to the level's load in Aggressive Inline, 11 in Dave Mirra BMX 2, 16 in
+BMX XXX, which then shows its level's own two screens before the ride). Leaving the level by the game's own exit
+(Aggressive Inline's pause menu's Exit Game or Level Select, the bike games' end of run and Exit) goes back to this
+list, on the row it was started from, not to the game's menus. The player picks the game, so each game keeps its
+physics, tricks and camera; the mix is in the menu and in the content (docs/CUSTOM-LEVELS.md section 1).
+
+**Which levels are listed.** A level of another game is listed for a player when the app's converter makes it into
+that player's game's files within the game's budgets (parts drawn, texels, the level files' size). That is measured
+ahead for every level and player (`collection/stock_fit.inc`, made by `tools/modding/stock_fit.py measure` with the
+converter as it is: a unit test fails when the converter's sources change without a new measure), so the list is
+drawn without converting anything. A level the play test found unfit is left out by name
+(`collection/maps.cpp` `kStockLeftOut`): Aggressive Inline's Tutorial for every player (an empty square without its
+lessons), and its Zoo for the bike games (over their budgets). The log names what a list shows and leaves out, with
+why (`[app] custom freeplay: listed for ...`, `left out for ...`). The games' level pictures are in their own menu
+archives, not read here: a stock level has no preview.
 
 A custom map is a folder or zip in the collection's Mods folder (`<support>/Mods/<map>/`) or in a game's own Mods
 folder (`<support>/games/<id>/Mods/<map>/`), or a folder in the maps folder (`<support>/Maps/<map>/`). It holds the
@@ -544,21 +607,24 @@ once a start of it has failed, the list shows the converter's reason for that ga
 screen's map of the level is made at the start from the files the game reads (the map's, or its conversion, over the
 disc), in memory, as the setup makes the stock levels' (with the goals of the map's own script or `OBJCTV.TXT`).
 
-**The slots.** Each game's own start route (its devstart override) takes the game from the title to its own player
-select, waits for the player's pick there, then picks the level and loads (`ZX_DEV_START_LEVEL`,
-`ZX_DEV_START_SKATER=ask`):
+**The slots.** Each game's own start (its devstart override) takes the boot to the level with no menu walked
+(`ZX_DEV_START_DIRECT=1`, `ZX_DEV_START_LEVEL`, `ZX_DEV_START_SKATER=<the row's pick>`): once the game has loaded its
+save it writes the words the game's level select writes (the mode, the player, the level) and enters the function the
+select's Cross ends in, so the game goes from its boot to the level's load. Nothing is opened in the save for it (a
+level's lock is its select's, never asked here). A level of the player's own game starts in its own slot; the slots
+maps and converted levels go to:
 
 - Aggressive Inline: `TUT`, the Tutorial's level 7 (`ASSETS/LEVELS/TUT`), reached through the Estate's free skate
   entry (the start gets `ZX_ESTATE=1` and `ZX_DEV_START_LEVEL=ESTATE`; `aggressive_inline_devstart.cpp`; the
   Estate made from the GameCube disc gives the entry), and `MOVIE`, the Movie Lot (`ASSETS/LEVELS/MOVIE`), free
   skate's first entry, open from the start (`ZX_DEV_START_LEVEL=0`): the slot without the GameCube disc. A map
-  converted for Aggressive Inline goes to `TUT` when the setup has the Estate, else to `MOVIE`.
+  converted for Aggressive Inline goes to `TUT` when the setup has the Estate, else to `MOVIE`. Its other free
+  skate levels (`CIVIC`, `INDUST`, `BRDWLK`, `CANNERY`, `HANGER`, `MUSEUM`) are started as its own, lent to no map.
 - Dave Mirra Freestyle BMX 2: the eight FREERIDE rows by their folders, `WOODWARD` (Woodward Camp, the first),
   `TRAINYAR`, `SWAMPYTR`, `COMMERCI`, `GALLOON`, `CLOVERLE`, `DEVILSPE`, `AIRPORT` (`ASSETS/LEVELS/<row>`, as
   `dm2_level_convert.py --level <row>` writes a level), reached as FREERIDE's level select values 0 to 7
-  (`dave_mirra_devstart.cpp`: FREERIDE, the rider and bike choices the player's, the modifiers, the level). Only
-  Woodward Camp is open in a fresh game: for the pick the row is opened in every character's record of the saved
-  game in memory, and the bits are put back once the level has begun. A FREERIDE level has no NPCs and no goals; the
+  (`dave_mirra_devstart.cpp`: FREERIDE, one rider, the level, then the game's own `bmxStartGame`). A FREERIDE
+  level has no NPCs and no goals; the
   rows differ in the far clip (the game's table: Woodward Camp 187 m, Commercial 331 m) and the tree fade (Swampy
   Trails' and Galloon's). Their level-point camera (the instructions, game over and after-replay screens) looks from
   the map's own camera points, not the row's in the executable's table: the start gets
@@ -567,12 +633,12 @@ select, waits for the player's pick there, then picks the level and loads (`ZX_D
   park saved in DM2's park editor (`park = park.dat`, a park stream; with the theme's files, `ASSETS/EDITOR/
   <theme>/`, when the map changes them), loaded by the game's own park code (the start gets `ZX_DM2_PARK_FILE`,
   `dave_mirra_saves.cpp`; `ZX_DEV_START_LEVEL=PARK`). A park plays in DM2 only, and no map is converted into the
-  park slot (a level there also holds its theme's editor objects).
+  park slot (a level there also holds its theme's editor objects). A park is the one start still walked through the
+  game's menus (FREERIDE, the rider and bike choices the player's there, the level select's park entry).
 - BMX XXX: the eight HARDCORE TOUR rows by their folders, `CHL_MULY` (The Bronx, the select's first row),
   `CHL_DAM`, `CHL_MNCO`, `CHL_NASA`, `CHL_SHEP`, `CHL_SYRA`, `CMP_RMPG`, `CMP_ROOT` (`ASSETS/LEVELS/<row>`), each
-  reached as its row (`bmx_xxx_devstart.cpp`: the rider select the player's, the row picked; the level is opened in
-  the saved game in memory for the pick and the bits put back once the level has begun, so a save made after keeps
-  the player's own progress). A challenge row has no clock: the ride lasts as long as the player likes; a
+  reached as its level (`bmx_xxx_devstart.cpp`: the boot's auto load of the save goes on to the menu that leaves
+  the front end, with the tour, the rider and the level written). A challenge row has no clock: the ride lasts as long as the player likes; a
   competition row (`CMP_*`) is a two-minute run. The tour reads the slot's `OBJCTV.TXT` (the map's own goals; a
   converted map's has none) and counts and marks its goals into the player's record of the row's level: the start
   keeps that record (the counts, the flags, the marks of the goals done) and puts it back on the screens a ride ends
@@ -584,9 +650,11 @@ When a game starts into a map, the map's files are read last of the mods (they w
 and the mods are read as the Mods page has them. Custom maps are the player's files: nothing is bundled with the app.
 
 Developer runs: `ZX_MENU_SCRIPT` drives the pages like the others (the tile is the fourth, then Enter, the player's
-tile, Enter, the map's row, Enter); `--game <id> --map <folder>` (or `ZX_APP_GAME`, `ZX_APP_MAP`) starts the listed
-map of that folder name for that game's player, with no menu first, converted as the map page does it;
-`ZX_DEV_START_SKATER=<n>` in the environment wins over `ask` for an unattended run. `[app] custom freeplay: ...` in
+tile, Enter, Down from the Rider row to the level's row, Enter); `--game <id> --map <folder>` (or `ZX_APP_GAME`,
+`ZX_APP_MAP`) starts the listed map of that folder name for that game's player, with no menu first, converted as the
+map page does it, and `--map <game>/<FOLDER>` (`dm2/WOODWARD`) a stock level; `ZX_DEV_START_SKATER=<n>` in the
+environment wins over the row's pick, and `ZX_DEV_START_DIRECT=0` there has the start walk the game's menus as it
+did before. `[app] custom freeplay: ...` in
 the log names the map, the game it was made in, its slot, the start, the mods the game was given, for a converted
 map the conversion's time and the files held in memory, and the bottom screen's map made for it. `zx-map-convert` (a
 build tool) writes a conversion to a folder.

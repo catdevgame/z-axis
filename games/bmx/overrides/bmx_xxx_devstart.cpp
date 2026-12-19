@@ -50,12 +50,36 @@
 // written meanwhile gets them as they were (keepLevelRecordInSave, the
 // native saves' completeSave).
 //
+//   ZX_DEV_START_DIRECT=1            no menu walked (the collection's
+//                                      Custom Freeplay): below.
+//
 // The values are the boot's (zx::boot::text: the environment, else what
 // the app gave this boot: collection/maps.h mapSlots).
+//
+// The direct start. The level select's Select (games/bmx/states/
+// front_end_menu.cpp) writes the next state, the level and the session kind
+// and goes to the menu that leaves the front end (kMenuLeaveFrontEnd: the
+// menus fade out, then the level state is asked for); the rider select
+// before it only keeps the cursor's character in the player's setup. A
+// level's lock is the select's list's own mark. And the boot's auto load of
+// the save (kMenuAutoLoad) ends by going to the menu g_frontEndReturnMenu
+// names, Press Start. So with ZX_DEV_START_DIRECT the front end's menu
+// handler (frontEndMenu, replaced) gets, on the auto load's Select, the
+// session's words written (one player, the rider, the tour, the level) and
+// the return menu made the leaving one: the front end goes from its auto
+// load straight to its fade out and the level, with no title, main menu,
+// rider select or level select shown and nothing opened in the save. Start
+// is pressed through the intro's screens only. There ZX_DEV_START_SKATER is
+// the rider's character (0 Twan .. 11 Nutter, those every save has open;
+// another only when the save has it open; else Twan). The level's own
+// screens before the ride are taken with Cross as above. Leaving the level
+// for the front end (the game's own exit question answered) leaves the game
+// for the collection's menu instead, when the app has one.
 
 #include "bmx_xxx.h"
 #include "sym/game_overrides/bmx_xxx_devstart.cpp.h"
 
+#include "overrides/zge_host.h"
 #include "machine.h"
 #include "runtime/boot_config.h"
 #include "runtime/pad.h"
@@ -157,6 +181,12 @@ namespace bmx_xxx::devstart
             std::vector<uint8_t> openedBefore; // each character's open bit as it was (0: it was shut)
             std::chrono::steady_clock::time_point crossed, placed;
             PS2Machine *runtime = nullptr;
+            // ZX_DEV_START_DIRECT: the start with no menu walked.
+            bool direct = false;
+            bool directAsked = false; // the session's words written, the front end leaving
+            bool leftSaid = false;
+            uint64_t vsync = 0;       // the last VBlank's count
+            PS2Machine::RecompiledFunction frontEndMenu = nullptr;
         };
         State &devStart() { return zx::session::state<State>(); }
 
@@ -402,9 +432,102 @@ namespace bmx_xxx::devstart
             return screen == kScreenInstructions || screen == kScreenObjectives;
         }
 
+        // ---- the direct start (ZX_DEV_START_DIRECT) ----------------------------
+
+        constexpr int32_t kMenuAutoLoad = 76;
+        constexpr uint32_t kMsgSelect = 0;              // frontEndMenu's message (games/bmx/ui/menu.h)
+        constexpr uint8_t kSessionTour = 0;             // g_sessionKind: HARDCORE TOUR
+        constexpr uint32_t kSetupBytes = 0x11u, kSetupCharacter = 0x03u; // PlayerSetup (games/bmx/profile/player_setup.h)
+        constexpr uint32_t kOpenCharacters = 12u;       // characters 0 .. 11: open in every save
+        constexpr uint16_t kCharacterLocked = 0x0001u;  // RiderCharacter::flags
+        constexpr uint32_t kCharacterFirstName = 0x02u;
+
+        void writeByte(uint8_t *rdram, uint32_t address, uint8_t value)
+        {
+            if (uint8_t *p = getMemPtr(rdram, address))
+                *p = value;
+        }
+
+        std::string guestText(const uint8_t *rdram, uint32_t address, size_t limit)
+        {
+            std::string text;
+            for (size_t i = 0; i < limit; ++i)
+            {
+                const uint8_t *p = getConstMemPtr(rdram, address + static_cast<uint32_t>(i));
+                if (!p || !*p)
+                    break;
+                text += static_cast<char>(*p);
+            }
+            return text;
+        }
+
+        uint32_t characterRecord(uint32_t character) { return sym::bmx::g_savedGame + kSavedCharacters + character * kCharacterBytes; }
+
+        // The front end's menu handler (frontEndMenu), replaced for the
+        // direct start: the auto load's Select, which goes to the menu
+        // g_frontEndReturnMenu names, finds the session's words written
+        // and that menu the leaving one.
+        void frontEndMenuHook(uint8_t *rdram, R5900Context *ctx, PS2Machine *runtime)
+        {
+            State &s = devStart();
+            if (s.direct && !s.directAsked && s.step != Step::Done && getRegU32(ctx, 4) == kMsgSelect && menuId(rdram) == kMenuAutoLoad)
+            {
+                s.directAsked = true;
+                if (!resolveRow(rdram) || s.levelNumber < 0)
+                {
+                    std::cerr << "[devstart] no level for " << s.level << std::endl;
+                    fail("level");
+                }
+                else
+                {
+                    uint32_t rider = s.rider;
+                    if (rider >= kRiderCharacters ||
+                        (rider >= kOpenCharacters && (byte(rdram, characterRecord(rider)) & kCharacterLocked) != 0u))
+                        rider = 0u;
+                    keepGoals(rdram);
+                    writeByte(rdram, sym::bmx::g_playerCount, 1u);
+                    writeByte(rdram, sym::bmx::g_currentPlayer, 0u);
+                    if (uint8_t *p = getMemPtr(rdram, sym::bmx::g_modalPlayerNum))
+                        std::memset(p, 0xFF, 4);
+                    writeByte(rdram, sym::bmx::g_playerSetups + kSetupCharacter, static_cast<uint8_t>(rider));
+                    writeByte(rdram, sym::bmx::g_sessionKind, kSessionTour);
+                    writeByte(rdram, sym::bmx::g_currentLevel, static_cast<uint8_t>(s.levelNumber));
+                    if (uint8_t *p = getMemPtr(rdram, sym::bmx::g_frontEndNextState))
+                    {
+                        const uint32_t next = kGameStateLevel;
+                        std::memcpy(p, &next, 4);
+                    }
+                    writeByte(rdram, sym::bmx::g_frontEndReturnMenu, static_cast<uint8_t>(kMenuLeaveFrontEnd));
+                    s.crossed = std::chrono::steady_clock::now();
+                    s.step = Step::Loading;
+                    std::cout << "[devstart] direct: the boot's auto load done (vsync " << s.vsync << ", " << s.bootPresses
+                              << " Start press(es) through the intro); HARDCORE TOUR level " << s.levelNumber << " (" << s.level
+                              << ") asked with rider " << rider << " (" << guestText(rdram, characterRecord(rider) + kCharacterFirstName, 0x20)
+                              << "): no menu walked" << std::endl;
+                }
+            }
+            s.frontEndMenu(rdram, ctx, runtime);
+        }
+
+        // At VBlank after the direct start placed the rider: the level
+        // state left for the front end is the game left for the
+        // collection's menu, which shows its map list again. Without a menu
+        // to go to, the game's own front end.
+        void leaveForCollection(const uint8_t *rdram)
+        {
+            State &s = devStart();
+            if (s.leftSaid || !zge_host::inCollection() || byte(rdram, sym::bmx::g_currentGameState) != kGameStateLevel ||
+                byte(rdram, sym::bmx::g_gameStatePhase) != 1u || byte(rdram, sym::bmx::g_nextGameState) != kGameStateFrontEnd)
+                return;
+            s.leftSaid = true;
+            std::cout << "[devstart] direct: the level left for the front end: no front end of the game's" << std::endl;
+            zge_host::exitToCollection("bmx", "the level's exit");
+        }
+
         void onVsync(uint8_t *rdram, uint64_t now)
         {
             State &s = devStart();
+            s.vsync = now;
             if (s.step == Step::Done || !rdram)
                 return;
             if (s.pressed && now >= s.releaseAt)
@@ -421,6 +544,18 @@ namespace bmx_xxx::devstart
             switch (s.step)
             {
             case Step::Boot:
+                if (s.direct)
+                {
+                    // The auto load's end starts the level (frontEndMenuHook);
+                    // Start through the intro's screens until then, never in
+                    // the front end.
+                    if (now >= 120u && state == kGameStateIntro && s.bootPresses < 200)
+                    {
+                        ++s.bootPresses;
+                        press(kStart, now, 4, 16); // (through the intro as fast as its screens take a press)
+                    }
+                    return;
+                }
                 // Start on the title (or through the intro's movies) until
                 // the main menu has the screen; settled 90 vsyncs.
                 if (now < 400u)
@@ -536,14 +671,16 @@ namespace bmx_xxx::devstart
                 {
                     s.placed = std::chrono::steady_clock::now();
                     const uint32_t level = byte(rdram, sym::bmx::g_currentLevel);
-                    std::cout << "[devstart] placed in level " << level << " (" << s.level << "): load " << seconds(s.crossed)
-                              << " s from the level select's Cross" << std::endl;
+                    std::cout << "[devstart] placed in level " << level << " (" << s.level << ") at vsync " << now << ": load " << seconds(s.crossed)
+                              << (s.direct ? " s from the start with no menu" : " s from the level select's Cross") << std::endl;
                     if (s.levelNumber >= 0 && level != static_cast<uint32_t>(s.levelNumber))
                         std::cerr << "[devstart] not the level asked for (" << s.levelNumber << ")" << std::endl;
                     s.step = Step::Placed;
                 }
                 return;
             case Step::Placed:
+                if (s.direct)
+                    leaveForCollection(rdram);
                 // The ride over (its end screens, where the game saves, or the
                 // game back in its menus): the goal counts kept put back.
                 if (!s.goalsBefore.empty() && (state == kGameStateFrontEnd || rideOver(word(rdram, sym::bmx::g_gameScreen))))
@@ -586,10 +723,20 @@ namespace bmx_xxx::devstart
             s.quitAfter = std::atof(quit);
         if (const char *keep = zx::boot::text("ZX_BMX_KEEP_LEVEL_GOALS"); keep && *keep && std::strcmp(keep, "0") != 0)
             s.keepGoals = true;
+        if (const char *direct = zx::boot::text("ZX_DEV_START_DIRECT"); direct && direct[0] == '1')
+        {
+            s.frontEndMenu = runtime.lookupFunction(sym::bmx::frontEndMenu);
+            s.direct = s.frontEndMenu && runtime.replaceFunction(sym::bmx::frontEndMenu, &frontEndMenuHook);
+            if (!s.direct)
+                std::cerr << "[devstart] the direct start's function is not there: through the menus" << std::endl;
+            else
+                s.askRider = false; // (the rider is a character there, never asked for)
+        }
         s.runtime = &runtime;
         runtime.addVSyncHook([](uint8_t *rdram, uint64_t vsync) { onVsync(rdram, vsync); });
         std::cout << "[devstart] on: HARDCORE TOUR level " << s.level << ", rider "
-                  << (s.askRider ? std::string("chosen by the player") : std::to_string(s.rider)) << std::endl;
+                  << (s.askRider ? std::string("chosen by the player") : std::to_string(s.rider))
+                  << (s.direct ? ", direct (no menu walked)" : "") << std::endl;
     }
 }
 

@@ -289,7 +289,13 @@ The rules:
 - EE time: generated code charges 32 cycles at every backward branch and 8 for every call it
   dispatches, and emulated time decides when vsyncs and interrupts fall. A readable body charges
   the 8 of each call it makes but none of the original's loop cycles, so at the defaults EE time,
-  and with it the vsync a read lands on, can differ from the original's. The gate does not compare time (it judges logic at
+  and with it the vsync a read lands on, can differ from the original's (`ZX_EE_TIME=<prefix>` writes what a run is
+  charged by vsync and by function, `tools/checks/eetime.py` sets two runs side by side: `check`, `cycles`, `frames`,
+  `drift`, `top`). Measured on one route a game: with the same work the defaults are charged 20 to 28 % of `off`'s
+  cycles, nearly all of the gap at branches back, and at the PS2's clock the difference a player meets is at loads
+  and hitches (shorter emulated loads, none of the frames `off` drops; 3 to 77 frames ahead after a minute, the
+  same or 3 more after ten). Decided 2026-12-18: left as it is, the defaults' time is not made to match the
+  original's; not to be opened again without new evidence. The gate does not compare time (it judges logic at
   4096x); a recording replays with its own build's readable set (`replay.py run`, DEVTOOLS.md). Frame seconds
   follow EE time in AI's first level frames (the adaptive frame limiter), so the tutorial's first tip, opened by a
   script timer, comes 22 frames later with the defaults at the PS2's clock and in every run at 4096 than in PCSX2
@@ -470,6 +476,20 @@ acts on it, fails (`frame_residue_read`; `frame_residue_read_value` where the by
 that does not act on it, a note (`frame_residue_masked`). Only recorded readers and recorded calls count, and the index is cached per folder under its recordings, their
 originals and the checker.
 
+`tools/checks/stackleak.py` reads such a replay's lines and names each leak: `list` gives the body, its leaking calls
+of those recorded, the first word with both sides' values and the readers, and lists as `callee` a body whose callee
+reads a word of its live frame unlike the original's (`callee_read`, which needs no index); `check` holds them against
+`tools/checks/stackleak_known.tsv`, so a body that starts to leak fails while the known ones are worked off.
+The whole run is `fncheck_corpus.py run --semantic --frame-index DIR`, then `stackleak.py check` on its lines.
+
+A leak is mended in the body that leaves the word, not in its reader. The reader is right as it is: the original
+reads the same local it never set, and results must be bit-identical, so what it finds there has to be the
+original's, and only the function that last used that stack can put it there. Where the word is a variable of the
+function (a counter, a flag, a range of cells) that variable becomes an `ee::Local`, placed by
+`readable_locals.tsv` when the original keeps it out of declaration order; an address the compiler only spilled is
+an `ee::Local` named `kept...`, written where the original writes it, with one comment for the group. A stored
+vector's lane that a VU0 register left there needs the VU0 rule below as well.
+
 A call is only as good as the registers it hands over. `ee::call` sets the arguments it names; `game::call`
 reaches its callee as C++ and sets none, so a function that leaves a register for a callee (`ee::call(method)`
 with a0 still the caller's, f12 still `seconds`) is right when a table call enters it and wrong from a
@@ -535,7 +555,16 @@ says a person can read it; they are reported apart and neither implies the other
   (settings.h, the FromGame calls), so the run repeats exactly whenever the window thread runs.
 - dm2logic for DM2 and bmxlogic for BMX XXX.
 
-A value left on the stack has no gate of its own: the replay answers calls and the A/B sees only dumps and streams.
+A value left on the stack: the stack-leak check (`stackleak.py check`; "How a function is proven") is the replay
+with the index of leftover reads, held against the known list. It is not in a merge's gate and nothing runs it by
+itself: it is run by hand, for each game before a release and by whoever changes what a body keeps in its frame
+(those functions only, with the index as it is: minutes). What it costs, 14 jobs on a 16-thread Linux machine,
+2026-12-18: the index of a game's whole corpus 992 s for AI, 926 s for DM2, 879 s for BMX XXX, again whenever a
+recording, an original or the checker changes; the replay with it 1,089 s, 1,792 s and 1,705 s, which is the gate's
+own replay over again. The index is made on Linux or macOS: Windows makes no perturbed replays, so there every read
+counts as acting and the verdicts differ. That day it found 91 leaking bodies of AI's 4,890 readable functions, 80 of
+DM2's 2,968 and 106 of BMX XXX's 4,537; `stackleak_known.tsv` holds those not mended since. Only recorded readers and
+recorded calls count. Without it the replay answers calls and the A/B sees only dumps and streams.
 `ZX_STACK_POISON=1` fills the stack below each readable function's sp with 0x5A: a run with it against a run without,
 same runner, shows every read of a value left there on an input's path, by the function or by a callee through a pointer
 into its frame. Lanes nothing reads move too (a vector's w). `career_ab.py stale` is that compare over every
@@ -660,6 +689,7 @@ one side has.
 | `diffcall.py`, `diffcall_search.py` | `tools/checks/` | generated calls from real game states, a coverage-guided search over them, for what no recording reaches (DEVTOOLS.md): evidence below Tested, never Verified |
 | `readable_lint.py`; `readable_place.py`, `readable_adopt.py` | `tools/readable/`; `tools/checks/` | the readability bar per function, the ratchet in the build, reported apart from Verified; every swept row's named file; a draft into committed source |
 | `readable_corpus.py`, `fncheck_corpus.py` | `tools/checks/` | record the corpus; replay it with verdicts and coverage |
+| `stackleak.py` | `tools/checks/` | the bodies that leave a stack word unlike the original where later code reads it, from a replay with the index of leftover reads: `list`, `check` against `stackleak_known.tsv` |
 | `readable_symbols.py` | `tools/readable/` | names for addresses: `generate`, the tables, the headers, `convert`, `comments`, `rename`, `layouts`, `lint`, `census` ("Symbols") |
 | `readable_sweep.py` | `tools/checks/` | draft, build, check, register, promote, demote, manifests |
 | `readable_draft.py`; `readable_draft_check.py` | `tools/readable/`; `tools/checks/` | drafts and their check |
@@ -668,7 +698,7 @@ one side has.
 | `workdb.py` | `tools/workdb/` | the database: `build`, `card`, `notes`, `query`, `emit`, `check-results` |
 | `dead_code.py` | `tools/readable/` | the dead-flagged functions by group (DEAD-CODE.md) |
 
-Runtime knobs for readable work: `ZX_READABLE`, `ZX_FNREC*`, `ZX_FNPROF` (`_FROM`, `_FOR`),
+Runtime knobs for readable work: `ZX_READABLE`, `ZX_FNREC*`, `ZX_FNPROF` (`_FROM`, `_FOR`), `ZX_EE_TIME` (`_FUNCTIONS`, `_FROM`, `_FOR`),
 `ZX_FNCYCLES` (`_FROM`, `_ARGS`), `ZX_TRACE_EE`, `ZX_SAFEPOINT_TRACE`, `ZX_GUEST_CALL`,
 `ZX_UNPACED`. Test-run helpers (`ZX_DEV_UNLOCK_ALL`, `ZX_DEV_START_LEVEL`, routes) are in DEVTOOLS.md.
 

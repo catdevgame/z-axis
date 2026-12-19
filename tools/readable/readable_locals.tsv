@@ -584,6 +584,15 @@
 0	0x0018D678	keepCameraEyeClear	8	fromEye	0x290
 0	0x0018D678	keepCameraEyeClear	9	up	0x2A0
 0	0x0018D678	keepCameraEyeClear	10	side	0x2B0
+0	0x0018D678	keepCameraEyeClear	11	keptLength	0x2C0
+0	0x0018D678	keepCameraEyeClear	12	axis	0x2C4
+0	0x0018D678	keepCameraEyeClear	13	count	0x2C8
+0	0x0018D678	keepCameraEyeClear	14	done	0x2CC
+0	0x0018D678	keepCameraEyeClear	15	keptLookAt	0x2D0
+0	0x0018D678	keepCameraEyeClear	16	keptDirection	0x2D4
+0	0x0018D678	keepCameraEyeClear	17	keptToEye	0x2D8
+0	0x0018D678	keepCameraEyeClear	18	keptSide	0x2DC
+0	0x0018D678	keepCameraEyeClear	19	keptLookAtAgain	0x2E0
 0	0x0018E4C0	updateR1Camera	0	eye	0x00
 0	0x0018E4C0	updateR1Camera	1	toLookAt	0x10
 0	0x0018E4C0	updateR1Camera	2	direction	0x20

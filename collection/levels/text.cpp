@@ -1,4 +1,6 @@
 // Text rules of the level files' names (collection/levels/text.h).
+#include "collection/levels/rounding.h"
+
 #include "collection/levels/text.h"
 
 #include <cstdio>

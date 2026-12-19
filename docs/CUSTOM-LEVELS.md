@@ -6,9 +6,11 @@ files.
 
 ## 1. Custom Freeplay across the games
 
-Custom Freeplay is a fourth entry on the collection's main menu, free play only, behind a setting that is off by
-default (`[general] custom_freeplay`). You pick a player type from any of the three games (an inline skater from
-Aggressive Inline, a rider from Dave Mirra BMX 2 or BMX XXX), then a map.
+Custom Freeplay is a fourth entry on the collection's main menu, free play only, behind a setting that is on by
+default (`[general] custom_freeplay`). You pick a player type from any of the games set up (an inline skater from
+Aggressive Inline, a rider from Dave Mirra BMX 2 or BMX XXX), then a level: one of your maps, or one of the games' own
+levels. The game then starts straight into that level, with the rider the list's Rider row has; no menu of the game's
+comes up, and leaving the level goes back to the list (docs/SETTINGS.md "Custom Freeplay").
 
 - **The player type picks the game.** Each game keeps its own physics, tricks, rider and camera: a skater boots AI,
   a rider boots DM2 or BMX XXX. The mix is in the collection's menu and in the content, never in one game's code: no
@@ -29,6 +31,15 @@ Aggressive Inline, a rider from Dave Mirra BMX 2 or BMX XXX), then a map.
   the folder as it is. A player of another game gets the map converted into its own game's files when its boot
   starts, in memory (`runtime/game_files.h` `registerMemoryFolder`, over the mods): nothing is written and
   nothing is cached. A conversion takes 80 to 350 ms and holds 3 to 9 MB while the game runs.
+- **The games' own levels.** With no map installed, the list is every stock level of the games set up that fits the
+  player: each is a map whose files are its game's own, read from the set-up game's folder in place
+  (`collection/maps.h` `listStockMaps`, `ASSETS/LEVELS/<L>`) and converted at the start like any other map (without
+  its goals: `OBJCTV.TXT`, the scripts and the asset libraries stay the target slot's converter-made ones). Whether a
+  level fits a player is not found by converting it when the list is drawn: `collection/stock_fit.inc` holds the
+  answer for every level and player, measured with the converter (`tools/modding/stock_fit.py measure`, which runs
+  `zx-map-convert` over the three games' levels and writes the table with a digest of `collection/levels`; a unit
+  test fails when the digest is stale). `kStockLeftOut` (`collection/maps.cpp`) leaves out by name what a play test
+  found unfit. A level of the player's own game starts as it is, in its own slot.
 - **The slots.** Each game lends free play these slots (`mapSlots`). A converted map goes into the target game's
   first slot its setup can start, unless the map names one with `slot.<game>`.
   - AI: free skate level 7 (folder `TUT`, reached through the Estate's entry; the slot's files are the map's, whatever
@@ -51,6 +62,29 @@ Aggressive Inline, a rider from Dave Mirra BMX 2 or BMX XXX), then a map.
   is a native port of the same chain from one game's files to another's, with no glTF or PNG in between. Its files
   are the Python chain's byte for byte: `zx-map-convert convert` writes them to a folder to compare, and
   `zx-map-convert export` prints the model in between. A change to one is a change to both.
+  - The arithmetic: every product and every sum is rounded on its own, as Python does. The app's build has the flag
+    (`ZX_FP_NO_CONTRACT`) and the sources say it themselves (`collection/levels/rounding.h`, the first include of every
+    `.cpp` there), so a clang build of them without the flag writes the same files; a fused one made 7 other face
+    normals, 84 bytes, of WOODWARD. The Python side is Python 3.12 or later (`sum()` and `math.dist`).
+  - The small check, with no disc: a made-up level (`tools/modding/made_up_level.py`, its files and the files made of
+    them in `tests/src/made_up_level.txt`). zx-tests holds the app's converter to it and
+    `tools/modding/level_parity_test.py` (lanecheck runs it) the Python ones and a build without the flag. A change that
+    is meant to change the files: both converters, then `python3 -I tools/modding/made_up_level.py --out
+    tests/src/made_up_level.txt`.
+  - The full check, every stock level of the three games' discs for each other game, every file byte for byte (54 pairs,
+    three minutes on the Mac; run it when either converter changes):
+
+    ```sh
+    ninja -C <build> zx-map-convert
+    python3 -I tools/modding/level_parity.py discs --tool <build>/runtime/zx-map-convert --work <scratch folder> \
+        --out <scratch folder>/table.tsv
+    ```
+
+    It ends with the count and exits 1 when a pair differs, when only one of the two converts a level, or when one
+    stops without a reason. Without a build dir, `level_parity.py build-tool --out FILE` makes the tool alone. A pair
+    over the target game's limits is refused by both (11 of the 54, MOVIE and MUSEUM for both bike games among them).
+  - A texture whose pixels pass the palette its header counts (MOVIE's lanterA01, MUSEUM's TELEPOLEA02) has the zero
+    entry there, opaque black, in both.
 - **The scene points across the games.** A level's DAT holds its scene points (SDPT: a kind, the hash of a class
   name; a name hash; an index; a place and a turn; the kind's record). What a conversion does with each kind:
 
@@ -61,7 +95,7 @@ Aggressive Inline, a rider from Dave Mirra BMX 2 or BMX XXX), then a map.
   | Spawn named by scripts or modes: AI's lessonOne ... lessonTwentyFive and wickedTree, BMX XXX's sniper_shooter and sniper_target, DM2's one unnamed hash | AI's `setRespawnLocation` script native, BMX XXX's paintball | carried by name (`#spawn=lessonOne`; `SCRIPT_SPAWNS`, `levels/scene.h scriptSpawns`) and written only into the files of the game that reads them; left out of the others (BMX XXX would take a lesson point as a respawn); the unnamed hash is left out |
   | CameraPos "idle" | BMX XXX's idle camera behind a competition's instructions and its GAME OVER (ANOTHER RUN) screen (`idleCameraMode`: points 1 to N in turn, the first tag byte the field of view; none: the level's origin) | carried as `#camera` nodes (`#fov=N`) in all three games' files; BMX XXX's other CameraPos names (" idle", "CHL", a "van" at index 0) have no reader and are left out |
   | DM2's level-point camera (no scene point: five points a level in the executable, `g_levelCameraPoints`) | DM2's mode 4 (a SESSION's or ProQuest's instructions, the leaderboard, multiplayer's time up and game select): 5 m above a point, looking at a point circling it; FREERIDE, the Custom Freeplay start, goes straight to the turn and its RUN FINISHED keeps the ground camera | `dm2_level_convert.py table-cameras` writes a level's row as its CameraPos idle points; DM2's level camera points option (`ZX_DM2_LEVEL_CAMERA_POINTS=1`, `levelCameraPoint`) takes a level's own in the row's place, and the DM2 slot's start turns it on. A point is the eye 5 m lower in DM2's files |
-  | Globals | the clear and fog colours, the fog and far clip (all three) | from the model's sky (each game's record) |
+  | Globals | the clear and fog colours, the fog and far clip (all three) | the source level's own clear colour and fog (`#globals`: the model's empty node the export writes): AI's and BMX XXX's fog goes between those two, with BMX XXX's far clip up to 600 m, as its fog ends there. No fog where either game draws none: DM2's levels have none in AI and BMX XXX, and a level with fog has a brighter far view and sky in DM2. A model with no `#globals`: from its sky (each game's record) |
   | Waypoint | the paths of the level's traffic, people, boats and path men | left out: those objects are the source level's |
   | AI's OAR zone boxes, NPC, pathhead and pathpoint, PARTICLE, POINTER; BMX XXX's PathMan, FastPathMan, MOTIONLIST, BirdObj | the levels' props, NPCs, critters, emitters and walkers | left out: each names the source level's own models, animations or scripts |
   | AI's sound emitter, BMX XXX's SoundEmitter | each game's ambient sounds at a place | left out: the record names the source game's own sounds |
@@ -69,10 +103,36 @@ Aggressive Inline, a rider from Dave Mirra BMX 2 or BMX XXX), then a map.
   | LensFlare (DM2, BMX XXX) | DM2's `placeLevelLensFlare` (its colour word); BMX XXX's has no readable reader yet | left out: BMX XXX's record is not known, so DM2's cannot be written as one |
   | EditAnchor, EditLightOmni and EditLightCone; AI's unread "start", "end", Competitor and MP Industrial's motion lists | the park editors' pieces and lights; nothing | left out: park editor themes only, or no reader |
 
+  **The start.** Each game finds the floor under a spawn its own way. AI places the skater while the level's objects
+  still have their bounding spheres about the world's origin, so its probe misses most of them and takes a floor further
+  down, which The Cape and Roots Jam have: for a map made in another game the objects are settled first
+  (`ZX_AI_SETTLED_START`, `games/aggressive/skater/player_setup.cpp`). DM2 wants a floor within 4 m
+  below a spawn, else it starts the rider at another one: `dm2_level_convert.py` (and the native converter) puts a spawn
+  more than 3 m up 1 m above its floor.
+
   A level with no idle camera of its own (every AI level) gets one where a game reads them (BMX XXX, DM2): 8 m behind
   its PlayerOne spawn along its facing, 3 m up, looking at a point 1 m above the spawn, 60 degrees. AI reads no camera
   (its pause and end of run stay on the follow camera); its files keep a map's cameras so they go on to the other
   games. The cameras and respawns add under 300 bytes to a converted map.
+- **What is drawn.** The games draw a part's strip groups, not its face list, and so does a conversion (both exports):
+  - a collidable face in no strip is collision nobody sees: a `#hidden` mesh, with no texture, UVs, colours or normals;
+  - what is drawn and does not collide (shadows, decals, halves of signs: mostly a strip's triangles with no face) stays in
+    its ground's object, under materials tagged `#nocollide`, the blended ones drawn last. In an object of its own a decal
+    could be drawn before its ground, which then failed the depth test: a hole;
+  - faces keep the order the strips draw them in: of two in one place the later shows;
+  - a material the source marks as its own object's decal (MATI flag 0x400, AI and BMX XXX) is tagged `#decal`: its object
+    is drawn with the opaque ones, before what blends over it (Syracuse's road, then the snow). DM2 has no such flag: its
+    conversion places the objects that blend over others last;
+  - a material that repeats a part of its texture (the GS's region repeat) gets that part as a texture of its own;
+  - a mirrored instance (TGIH 0x400) is a node tagged `#mirrored`: its mesh mirrored in x, then the node's turn. DM2's
+    loader takes the flag too (`loadPlacedInstance`), though no level of its own has it;
+  - DM2's water keeps the colour and half blend its game gives it each frame, still. Its trees do not fade near the camera.
+
+  Left out: BMX XXX's pickups, checkpoints, carried objects and flock boxes, and what AI's scripts hide from the start
+  (`collection/levels/hidden_objects.inc`, measured in the running game).
+- **Draws in a frame.** A level from another game has no visibility zones, so a view can hold more parts than the game's
+  draw buckets (512 in the first; a full one drops what comes after). Such a map gets four times the room
+  (`ZX_MAP_DRAW_ROOM`, `engine/zge/render/draw.cpp`), and in DM2 its own far clip, not its slot's level's.
 - **Tag words.** The faces' and edges' tag words go with a map too: the word a TGFT or TGFE record carries (AI's
   FaceTag event word and EdgeTag event id, the bike games' `tag`). The games' goals and events find faces and edges by
   them: DM2's gaps (`g_levelGapDefs`, by face tags, in FREERIDE too), BMX XXX's PROXIMITY, TRANSFER and GRIND

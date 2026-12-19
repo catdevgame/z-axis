@@ -22,6 +22,7 @@
 #include "collection/mods.h"
 #include "collection/mod_install.h"
 #include "collection/offered.h"
+#include "collection/keep_files.h"
 #if defined(__ANDROID__)
 #include "platform/android/android_assets.h"
 #include "platform/android/android_gallery.h"
@@ -32,6 +33,7 @@
 #include "collection/show_folder.h"
 #include "collection/picture_file.h"
 #include "collection/save_profiles.h"
+#include "collection/unlocked_saves.h"
 #include "collection/practice.h"
 #include "collection/updater.h"
 #include "collection/recomplauncher.h"
@@ -121,6 +123,9 @@ extern "C" int __llvm_profile_write_file(void);
 #ifndef ZX_APP_VERSION
 #define ZX_APP_VERSION "dev"
 #endif
+#ifndef ZX_APP_BUILD
+#define ZX_APP_BUILD "unknown"
+#endif
 
 namespace zx_app
 {
@@ -133,6 +138,15 @@ namespace zx_app
         const char *appVersion()
         {
             return kVersionStamp + sizeof("zx-app-version ") - 1;
+        }
+        // How it was built (CMake ZX_APP_BUILD, ps2/CMakeLists.txt: LTO, the debug panel, the game modules, the
+        // flavour, the games' list), as one string in the binary too, "zx-app-build lto=off debug-ui=on ...": the
+        // release check reads it from an APK's native library and holds it to platform/android/release-build.cmake.
+        // appBuild(): the line's values, for the log's start.
+        constexpr char kBuildStamp[] = "zx-app-build " ZX_APP_BUILD;
+        const char *appBuild()
+        {
+            return kBuildStamp + sizeof("zx-app-build ") - 1;
         }
     }
 
@@ -295,6 +309,21 @@ namespace zx_app
             dup2(fileno(stdout), fileno(stderr));
 #endif
             std::setvbuf(stderr, nullptr, _IONBF, 0);
+        }
+
+        // stdout and stderr off the log file (to nowhere), so that this
+        // process holds it open no longer.
+        void closeLogFile()
+        {
+            std::fflush(stdout);
+            std::fflush(stderr);
+#if defined(_WIN32)
+            if (std::freopen("NUL", "w", stdout))
+                _dup2(_fileno(stdout), _fileno(stderr));
+#else
+            if (std::freopen("/dev/null", "w", stdout))
+                dup2(fileno(stdout), fileno(stderr));
+#endif
         }
 
         struct AppState
@@ -990,7 +1019,7 @@ namespace zx_app
                     break;
                 }
             }
-            if (padPressed == 0 && !keys.empty())
+            if (padPressed == 0 && !keys.empty() && !ps2_host::input().back)
                 p.device = col::HintDevice::Keyboard;
             std::vector<col::PlaybackCommand> commands = {col::playbackCommand(keys, padPressed, p.paused)};
             {
@@ -1392,12 +1421,12 @@ namespace zx_app
                                  "Hides the HUD pieces the bottom screen already shows.");
         }
 
-        // Custom Freeplay (collection/maps.h): the menu's fourth tile. Off by
-        // default: the menu as it was, no boot given a map.
+        // Custom Freeplay (collection/maps.h): the menu's fourth tile. On by
+        // default; off, the menu without it and no boot given a map.
         zx::settings::Setting customFreeplaySetting(AppState &state)
         {
             return toggleSetting(state, "game.custom_freeplay", "Custom Freeplay", &Settings::customFreeplay,
-                                 "Adds a tile for custom maps.");
+                                 "A tile to play any game's levels as any player.");
         }
 
         // The collection's menu ([menu], collection/menu_scene.h): what plays
@@ -1515,7 +1544,11 @@ namespace zx_app
             resolution.label = "Resolution";
             resolution.kind = st::Kind::Choice;
             resolution.choices = {"Native", "2x", "3x", "4x"};
+#if defined(__ANDROID__)
+            resolution.help = "About 640x448 times this."; // (2x with Full Height: 1280x672, rendererScale)
+#else
             resolution.help = "640x448 times this.";
+#endif
             resolution.current = [&state]() { return std::clamp(state.settings.internalResolution, 1, 4) - 1; };
             resolution.apply = [&state, &runtime](int value)
             {
@@ -2017,24 +2050,45 @@ namespace zx_app
             return nativeSavesFolder() / (zx::saves::safeFileName(profile ? profile : "", "Career") + ".sav");
         }
 
+        // A game's save as a PS2 memory card has it (GameProfile::saveDir,
+        // "FOLDER[/DATAFILE][,FOLDER...]"): the game save's folder, the file
+        // of it that is the save ("": the one named like the folder), and the
+        // game's other save folders (DM2's park and replay libraries).
+        struct CardSaveNames
+        {
+            std::string folder, dataFile;
+            std::vector<std::string> others;
+        };
+        CardSaveNames cardSaveNamesOf(const GameProfile &game)
+        {
+            CardSaveNames names;
+            std::string entry = game.saveDir;
+            for (size_t comma; (comma = entry.rfind(',')) != std::string::npos; entry.resize(comma))
+                names.others.insert(names.others.begin(), entry.substr(comma + 1));
+            const size_t slash = entry.find('/');
+            names.folder = entry.substr(0, slash);
+            names.dataFile = slash == std::string::npos ? std::string() : entry.substr(slash + 1);
+            return names;
+        }
+
+        // Where the menu imports a PS2 save at any time (refreshSaveProfiles), as the menus name it.
+        constexpr const char *kImportRowPath = "Settings > Save Profiles > Import a PS2 Save";
+
         // Offers once to copy the game's save from a PCSX2 card: into the
         // native save file, or into card slot 1 with ZX_SAVES=card. The
         // game's other save folders on the card (the profile's saveDir after
         // the game save's, comma-separated: DM2's park and replay libraries)
         // come with it: natively into <saves>/PCSX2 card (kPcsx2CardFolder),
         // where the game's own import brings their saves in and never replaces
-        // one; with ZX_SAVES=card into card slot 1 when it has none.
+        // one; with ZX_SAVES=card into card slot 1 when it has none. The
+        // question says where the same import is afterwards (the Save
+        // Profiles page's row), for the player who says Not Now.
         void offerPcsx2Import(AppState &state)
         {
-            std::string saveEntry = g_game->saveDir;
-            if (saveEntry.empty())
+            const CardSaveNames names = cardSaveNamesOf(*g_game);
+            const std::string &saveDir = names.folder;
+            if (saveDir.empty())
                 return;
-            std::vector<std::string> otherFolders;
-            for (size_t comma; (comma = saveEntry.rfind(',')) != std::string::npos; saveEntry.resize(comma))
-                otherFolders.insert(otherFolders.begin(), saveEntry.substr(comma + 1));
-            const size_t slash = saveEntry.find('/');
-            const std::string saveDir = saveEntry.substr(0, slash);
-            const std::string dataFile = slash == std::string::npos ? std::string() : saveEntry.substr(slash + 1);
             const bool native = nativeSaves();
             const std::filesystem::path saveFile = nativeSaveFile();
             std::error_code ec;
@@ -2044,14 +2098,14 @@ namespace zx_app
                                   (native && std::filesystem::exists(saveFile, ec));
             auto import = [&](const std::filesystem::path &card, bool overwrite, std::string &error)
             {
-                const bool imported = native ? importCardSaveToFile(card, saveDir, saveFile, overwrite, &error, dataFile)
+                const bool imported = native ? importCardSaveToFile(card, saveDir, saveFile, overwrite, &error, names.dataFile)
                                              : importCardSave(card, saveDir, state.paths.memcardSlot1, overwrite, &error);
-                if (!imported || otherFolders.empty())
+                if (!imported || names.others.empty())
                     return imported;
                 std::string why;
                 const std::vector<std::string> copied =
-                    native ? importCardFolders(card, otherFolders, nativeSavesFolder() / zx::saves::kPcsx2CardFolder, true, &why)
-                           : importCardFolders(card, otherFolders, state.paths.memcardSlot1, false, &why);
+                    native ? importCardFolders(card, names.others, nativeSavesFolder() / zx::saves::kPcsx2CardFolder, true, &why)
+                           : importCardFolders(card, names.others, state.paths.memcardSlot1, false, &why);
                 for (const std::string &folder : copied)
                     std::cout << "[app] import " << card.string() << ": " << folder << " too" << std::endl;
                 if (!why.empty())
@@ -2076,14 +2130,23 @@ namespace zx_app
             state.settings.pcsx2ImportOffered = true;
             saveSettingsNow(state);
             const std::filesystem::path &card = cards.front();
-            if (!platform::ask("Import your PCSX2 save?",
-                               "A " + std::string(g_game->name) + " save was found on the PCSX2 memory card \"" + card.filename().string() +
-                                   "\". Your PCSX2 card stays as it is.",
-                               "Import", "Not Now"))
+            // (a headless run has nobody to ask and shows no window: ZX_PCSX2_CARD_YES is its yes, here and at the
+            // menu's Import a PS2 Save, and without it the answer is Not Now)
+            if (!(envSet("ZX_PCSX2_CARD_YES") ||
+                  (!headlessHost() &&
+                   platform::ask("Import your PCSX2 save?",
+                                 "A " + std::string(g_game->name) + " save was found on the PCSX2 memory card \"" + card.filename().string() +
+                                     "\". Your PCSX2 card stays as it is. To import later: the menu's " + kImportRowPath + ".",
+                                 "Import", "Not Now"))))
+            {
+                std::cout << "[app] the PCSX2 save's import: not now (later: " << kImportRowPath << ")" << std::endl;
                 return;
+            }
             std::string error;
             if (import(card, false, error))
                 std::cout << "[app] imported the save from " << card.string() << std::endl;
+            else if (headlessHost())
+                std::cerr << "[app] the save could not be imported: " << error << std::endl;
             else
                 platform::showMessage("The save could not be imported", error, false);
         }
@@ -2100,11 +2163,44 @@ namespace zx_app
             return resources;
         }
 
+        // This copy's folders for Keep Files (collection/keep_files.h): the
+        // app's own, the user's support folder for it (as resolveAppPaths
+        // names it with no portable mode) and "<app> Data" beside the app.
+        FilesFolders filesFolders(const char *argv0)
+        {
+            FilesFolders folders;
+            folders.appFolder = appFolder(argv0);
+            folders.besideFolder = besideFolderOf(folders.appFolder, ZX_APP_NAME);
+            const AppPaths own = resolveAppPaths(ZX_APP_NAME, [](const char *name) -> const char * { return std::getenv(name); });
+            // (no user folder named: the support folder would be "<app>" in the folder the app was started from)
+            if (own.supportDir.is_absolute())
+                folders.userFolder = own.supportDir;
+            return folders;
+        }
+
+        // Whether this copy keeps its files where portable.txt says: not
+        // when ZX_APP_SUPPORT_DIR names the folder (automated runs), nor
+        // under RecompLauncher, whose folder wins (collection/recomplauncher.h).
+        bool portableModeApplies()
+        {
+            const char *forced = std::getenv("ZX_APP_SUPPORT_DIR");
+            return !(forced && forced[0]) && recompLauncherData(getEnv).empty();
+        }
+
+        // What a move of the files (the Games page's Keep Files) did at this
+        // start, said once the log is open (reportFilesMove).
+        MoveOutcome g_filesMove;
+        // Keep Files prepared a move: the app quits and starts again (quitApp).
+        bool g_filesMoveRestart = false;
+
         // Portable mode: a portable.txt next to the app keeps settings,
         // saves, mods, logs and screenshots in "<app> Data" beside it
         // instead of the user's folders (unless ZX_APP_SUPPORT_DIR says).
         // Under RecompLauncher they are kept in the folder it gives, whatever
-        // portable.txt says (collection/recomplauncher.h).
+        // portable.txt says (collection/recomplauncher.h). A move between
+        // the two places that the Games page's Keep Files row asked for (or
+        // one a start before this did not finish) is carried out first,
+        // while nothing in either folder is open.
         void applyPortableMode(const char *argv0)
         {
             if (envSet("ZX_APP_SUPPORT_DIR"))
@@ -2114,10 +2210,28 @@ namespace zx_app
                 g_portableSupportDir = data;
                 return;
             }
-            const std::filesystem::path folder = appFolder(argv0);
-            std::error_code ec;
-            if (!folder.empty() && std::filesystem::is_regular_file(folder / "portable.txt", ec))
-                g_portableSupportDir = (folder / (std::string(ZX_APP_NAME) + " Data")).string();
+            const FilesFolders folders = filesFolders(argv0);
+            if (folders.appFolder.empty())
+                return;
+            g_filesMove = finishMove(folders);
+            // (Unrecorded: the files are where the move put them and portable.txt could not be changed to say so)
+            const FilesPlace place = g_filesMove.kind == MoveOutcome::Kind::Unrecorded ? g_filesMove.to : filesPlaceNow(folders);
+            if (place == FilesPlace::BesideApp)
+                g_portableSupportDir = folders.besideFolder.string();
+        }
+
+        // The start's move of the files, in the log; one that was not
+        // carried out is told to the player too (their files are where they
+        // were).
+        void reportFilesMove()
+        {
+            for (const std::string &line : g_filesMove.log)
+                std::cout << "[app] keep files: " << line << std::endl;
+            if (g_filesMove.kind == MoveOutcome::Kind::Kept && !g_filesMove.message.empty())
+                platform::showMessage("Your files were not moved", g_filesMove.message + " They are where they were.", false);
+            if (g_filesMove.kind == MoveOutcome::Kind::Unrecorded)
+                platform::showMessage("Your files were moved", g_filesMove.message, false);
+            g_filesMove = {};
         }
 
         // Screenshots: Pictures/<app> in the user's home, or Screenshots in
@@ -2512,6 +2626,8 @@ namespace zx_app
                 namespace ex = zx::app::extras;
                 if (!custom || !slot || slot->park || !slot->panelLevel[0])
                     return;
+                if (custom->stock && !converted)
+                    return; // the level as its own game has it: the setup's own panel file
                 const CustomMap &map = *custom;
                 const auto start = std::chrono::steady_clock::now();
                 ex::FolderFiles discFiles;
@@ -2698,7 +2814,12 @@ namespace zx_app
                 folders.customMap = customMap->folder;
                 folders.customMapSlot = converted && converted->slot ? converted->slot->slot : customMap->slot;
                 folders.customMapSlotNpcs = customMap->slotNpcs && !converted;
-                folders.customMapConverted = converted != nullptr;
+                // (the folder is not read as a mod when the files are the
+                // memory folder's, nor a stock level's: it is the game's disc)
+                folders.customMapConverted = converted != nullptr || customMap->stock;
+                folders.customMapOtherGame = customMap->game != game.id;
+                // The rider the map page's row has for this player type (its last pick).
+                folders.customMapRider = freeplayRider(appPaths.supportDir / kFreeplayPicksFile, game.id);
                 folders.customMapPark = converted ? std::string() : customMap->park;
             }
             zx::BootConfig config =
@@ -2771,7 +2892,8 @@ namespace zx_app
                 const std::string scale = config.text("ZX_GS_SCALE");
                 const bool gpu = backend == "gpu";
                 std::cout << "[app] renderer: " << (gpu ? "GPU, internal resolution " : "CPU")
-                          << (gpu ? (scale.empty() ? std::string("1") : scale) + "x" : "") << std::endl;
+                          << (gpu ? (scale.empty() ? std::string("1") : scale) : "")
+                          << (gpu && scale.find('x') == std::string::npos ? "x" : "") << std::endl;
             }
             // Scripted and remote-controlled runs have no window focus; never
             // pause them.
@@ -3371,6 +3493,7 @@ namespace zx_app
             bool settingUpFound = false; // (the menu's thread) it sets up the discs found: the Games page shows their progress
             bool updating = false;       // (the menu's thread) with settingUpFound: the update's work (startUpdate), on those rows
             bool settingsImported = false; // (mutex) a saves import replaced the settings files
+            bool filesMoveReady = false;   // (mutex) Keep Files: the move is prepared, the app starts again to finish it
             std::atomic<bool> cancel{false};
             std::atomic<bool> finished{false};
 
@@ -3597,6 +3720,57 @@ namespace zx_app
             return true;
         }
 
+        // The files picked with a game's Import a PS2 Save row (the Save
+        // Profiles page; the dialog's callback may run on another thread): a
+        // path, or a document (Android's), for that game.
+        struct SavePicks
+        {
+            std::mutex mutex;
+            std::vector<std::pair<int, std::string>> picks;
+        };
+        SavePicks g_savePicks;
+
+        void keepSavePick(int game, std::string pick)
+        {
+            std::lock_guard lock(g_savePicks.mutex);
+            g_savePicks.picks.emplace_back(game, std::move(pick));
+        }
+
+        // The system's picker for a PS2 save's file: a memory card image or
+        // one save's file (collection/card_import.h tells them by their
+        // bytes, so every file can be picked). A menu script's pick: step
+        // answers in its place. False when there is no window to show one on.
+        bool askForSave(int game, std::deque<std::string> &scriptPicks)
+        {
+            if (!scriptPicks.empty())
+            {
+                keepSavePick(game, std::move(scriptPicks.front()));
+                scriptPicks.pop_front();
+                return true;
+            }
+            // (read once, now: no lasting grant)
+            if (platform::pickDocumentsOnce(false, [game](std::vector<std::string> picks)
+                                            {
+                                                if (!picks.empty())
+                                                    keepSavePick(game, std::move(picks.front()));
+                                            }))
+                return true;
+            SDL_Window *window = ps2_host::sdlWindow();
+            if (!window)
+                return false;
+            static const SDL_DialogFileFilter kFilters[] = {{"PS2 saves (ps2, psu, max, cbs)", "ps2;psu;max;cbs"}, {"All files", "*"}};
+            const SDL_DialogFileCallback picked = [](void *userdata, const char *const *files, int)
+            {
+                const std::unique_ptr<int> forGame(static_cast<int *>(userdata));
+                if (!files)
+                    std::cerr << "[saves] the file dialog failed: " << SDL_GetError() << std::endl;
+                else if (*files)
+                    keepSavePick(*forGame, *files);
+            };
+            SDL_ShowOpenFileDialog(picked, new int(game), window, kFilters, 2, nullptr, false);
+            return true;
+        }
+
         // The text the menu draws when AI's menu font is not there (AI not
         // set up yet): SDL's own 8x8 characters, twice their size.
         col::BitmapFont builtInFont()
@@ -3700,6 +3874,7 @@ namespace zx_app
             // the custom maps of the maps folder (listed again whenever the
             // map page opens) and the map page's rows for the player's game.
             std::vector<int> players;
+            int gamesSetUp = 0; // (read with the front end)
             col::Layout playerLayout = col::layout(kWidth, kHeight, kGameCount);
             col::PageLayout playerPage = col::pageLayout(kWidth, kHeight, 0);
             std::string playersNote;
@@ -3727,9 +3902,12 @@ namespace zx_app
                     Repair,
                     Remove,
                     SetUpFound, // the games ticked among the discs found
+                    KeepFiles,  // Keep Files chosen: `game` is the choice (0 the user's folder, 1 beside the app)
                 } kind = None;
                 int game = -1;
             } request;
+            // Why Keep Files' last choice was refused ("" not): the row's help line says it.
+            std::string keepFilesWhy;
             // The discs the last search found (Find Discs, a drop), where
             // it looked, each game's plan and tick; why each game the last
             // setup of them did not set up ("" none), until the next search.
@@ -4048,16 +4226,62 @@ namespace zx_app
             return [installed](const MapSlot &slot) { return offered(slot.need, installed); };
         }
 
-        // Every map the menu lists (collection/maps.h listAllMaps): the
-        // collection's Mods folder's, each game's own Mods folder's, the
-        // maps folder's.
+        // The map page's Rider (Skater) row for `player`: the rider a start
+        // from the page gives the player, as no rider select of the game's
+        // is shown (collection/maps.h freeplayRiders: those every save of
+        // the game has open). The pick is kept for the player type in the
+        // app's own file, the last one chosen there next time.
+        col::SettingsRow riderRow(const AppPaths &collection, const GameProfile &player)
+        {
+            const std::vector<FreeplayRider> &riders = freeplayRiders(player.id);
+            const std::filesystem::path file = collection.supportDir / kFreeplayPicksFile;
+            col::SettingsRow row;
+            row.kind = col::SettingsRow::Choice;
+            row.label = freeplayRiderWord(player.id);
+            for (const FreeplayRider &rider : riders)
+                row.choices.push_back(rider.name);
+            row.help = std::string("Who you start every level here as.");
+            const std::string game = player.id;
+            // (the file read once, when the page's rows are made)
+            const auto at = std::make_shared<int>(0);
+            const int number = freeplayRider(file, game);
+            for (size_t i = 0; i < riders.size(); ++i)
+                if (riders[i].number == number)
+                    *at = static_cast<int>(i);
+            row.current = [at]() { return *at; };
+            row.apply = [file, game, at](int value)
+            {
+                const std::vector<FreeplayRider> &riders = freeplayRiders(game);
+                if (value < 0 || value >= static_cast<int>(riders.size()))
+                    return;
+                *at = value;
+                const FreeplayRider &rider = riders[static_cast<size_t>(value)];
+                const bool kept = setFreeplayRider(file, game, rider.number);
+                std::cout << "[app] custom freeplay: " << game << "'s " << freeplayRiderWord(game) << ": " << rider.name << " ("
+                          << rider.number << ")" << (kept ? "" : ": not kept (" + file.string() + ")") << std::endl;
+            };
+            return row;
+        }
+
+        // Every map the menu lists: the player's own (collection/maps.h
+        // listAllMaps: the collection's Mods folder's, each game's own Mods
+        // folder's, the maps folder's), then the stock levels of the games
+        // set up (listStockMaps: each game's disc folder, read in place).
         std::vector<CustomMap> listMenuMaps(const AppPaths &collection)
         {
             std::vector<CustomMap> gameMaps;
             for (const GameProfile &game : kGamesInOrder)
                 for (CustomMap &map : listGameMaps(collection.supportDir / "games" / game.id / kModsFolder, game.id))
                     gameMaps.push_back(std::move(map));
-            return listAllMaps(listSharedMods(sharedModsFolder(collection)), collection.supportDir / kMapsFolder, gameMaps);
+            std::vector<CustomMap> maps =
+                listAllMaps(listSharedMods(sharedModsFolder(collection)), collection.supportDir / kMapsFolder, gameMaps);
+            std::map<std::string, std::filesystem::path> discs;
+            for (const GameProfile &game : kGamesInOrder)
+                if (gameHasFiles(g_argv0, game))
+                    discs[game.id] = discFolder(g_argv0, game);
+            for (CustomMap &map : listStockMaps(discs))
+                maps.push_back(std::move(map));
+            return maps;
         }
 
         // What a game none of whose slots the setup starts lacks, as the map
@@ -4078,71 +4302,122 @@ namespace zx_app
             return false;
         }
 
-        // The custom maps of the collection's maps folder (collection/maps.h),
-        // and the map page's rows for the player's game `game`: every map the
-        // game can start (as it is, or converted from the game it was made in)
-        // starts it (a Boot with the map's index); one that did not convert
-        // for this game this session is listed with why. Previews are read
-        // here (BMPs, PNGs, JPEGs: collection/picture_file.h).
+        // The map page's rows for the player's game `game`, from every map
+        // the menu lists (listMenuMaps). The player's own maps first, under
+        // "Your Maps": every one the game can start (as it is, or converted
+        // from the game it was made in) starts it (a Boot with the map's
+        // index), and one that did not convert for this game this session is
+        // listed with why. Then the stock levels, a group a game set up
+        // ("From <game>"), the other games' first and the player's own
+        // game's last: only those
+        // that fit this player (collection/maps.h stockListing); the ones
+        // left out are counted in the log with why. Previews are read here
+        // (BMPs, PNGs, JPEGs: collection/picture_file.h).
         void refreshMaps(MenuScreen &menu, const AppPaths &collection, int game)
         {
             menu.maps = listMenuMaps(collection);
             std::vector<col::MapChoice> choices;
             const GameProfile &player = kGamesInOrder[static_cast<size_t>(std::clamp<int>(game, 0, static_cast<int>(kGameCount) - 1))];
             const SlotStartable startable = slotStartable(player);
-            for (size_t i = 0; i < menu.maps.size(); ++i)
+            const auto shortName = [](const std::string &id)
             {
-                const CustomMap &map = menu.maps[i];
-                col::MapChoice choice;
-                choice.name = map.name;
-                choice.author = map.author;
-                choice.where = map.where;
-                choice.game = game;
-                choice.map = static_cast<int>(i);
-                const GameProfile *madeIn = nullptr;
                 for (const GameProfile &each : kGamesInOrder)
-                    if (map.game == each.id)
-                        madeIn = &each;
-                choice.builtFor = madeIn ? col::shortGameName(madeIn->id) : map.game;
-                choice.playable = mapPlayableIn(map, player.id, startable);
-                const auto failure = menu.conversionFailures.find(map.where + "|" + player.id);
-                const MapSlot *own = mapSlot(map.game, map.slot);
-                if (failure != menu.conversionFailures.end())
+                    if (id == each.id)
+                        return std::string(col::shortGameName(each.id));
+                return id;
+            };
+            size_t own = 0, stockListed = 0;
+            std::vector<std::string> leftOut;
+            // (the groups in their order: 0 the player's maps, 1 the other games' levels, 2 its own game's)
+            for (int group = 0; group < 3; ++group)
+                for (size_t i = 0; i < menu.maps.size(); ++i)
                 {
-                    choice.playable = false;
-                    choice.why = failure->second;
+                    const CustomMap &map = menu.maps[i];
+                    if ((map.stock ? (map.game == player.id ? 2 : 1) : 0) != group)
+                        continue;
+                    col::MapChoice choice;
+                    choice.name = map.name;
+                    choice.author = map.author;
+                    choice.where = map.where;
+                    choice.game = game;
+                    choice.map = static_cast<int>(i);
+                    choice.builtFor = shortName(map.game);
+                    choice.playable = mapPlayableIn(map, player.id, startable);
+                    const auto failure = menu.conversionFailures.find(map.where + "|" + player.id);
+                    if (map.stock)
+                    {
+                        // A stock level: listed when it fits this player, and
+                        // the setup starts a slot for it.
+                        StockListing listing;
+                        for (const StockLevel &level : stockLevels())
+                            if (map.game == level.game && map.slot == level.folder)
+                                listing = stockListing(level, player.id);
+                        if (listing.listed && !choice.playable)
+                            listing = {false, "no slot of " + std::string(player.id) + " starts with this setup"};
+                        if (listing.listed && failure != menu.conversionFailures.end())
+                            listing = {false, "did not convert: " + failure->second};
+                        if (!listing.listed)
+                        {
+                            leftOut.push_back(map.where + " (" + listing.why + ")");
+                            continue;
+                        }
+                        ++stockListed;
+                        choice.group = "From " + choice.builtFor;
+                        choice.stock = true;
+                        choice.converted = map.game != player.id;
+                        choices.push_back(std::move(choice));
+                        continue;
+                    }
+                    ++own;
+                    choice.group = "Your Maps";
+                    const MapSlot *slot = mapSlot(map.game, map.slot);
+                    if (failure != menu.conversionFailures.end())
+                    {
+                        choice.playable = false;
+                        choice.why = failure->second;
+                    }
+                    else if (choice.playable)
+                        choice.why.clear();
+                    else if (!slot || !slot->lent)
+                        choice.why = std::string("its files are in no slot ") + col::shortGameName(map.game) + " lends";
+                    else if (slot->park && map.game != player.id)
+                        choice.why = std::string("a park: ") + col::shortGameName(map.game) + " only";
+                    else if (mapPlayableIn(map, player.id))
+                        choice.why = kStartNeeds; // a slot the setup cannot start
+                    else
+                        choice.why = "not for this game";
+                    std::vector<uint8_t> bytes;
+                    col::Image preview;
+                    if (map.readPreview(bytes) && col::readPictureFile(bytes, preview))
+                        choice.preview = std::make_shared<const col::Image>(std::move(preview));
+                    else if (!map.preview.empty())
+                        std::cout << "[app] custom freeplay: " << map.previewFile().string()
+                                  << " not read (a PNG, a JPEG, or a BMP of 4, 8, 24 or 32 bits)" << std::endl;
+                    choices.push_back(std::move(choice));
                 }
-                else if (choice.playable)
-                    choice.why.clear();
-                else if (!own)
-                    choice.why = std::string("its files are in no slot ") + col::shortGameName(map.game) + " lends";
-                else if (own->park && map.game != player.id)
-                    choice.why = std::string("a park: ") + col::shortGameName(map.game) + " only";
-                else if (mapPlayableIn(map, player.id))
-                    choice.why = kStartNeeds; // a slot the setup cannot start
-                else
-                    choice.why = "not for this game";
-                std::vector<uint8_t> bytes;
-                col::Image preview;
-                if (map.readPreview(bytes) && col::readPictureFile(bytes, preview))
-                    choice.preview = std::make_shared<const col::Image>(std::move(preview));
-                else if (!map.preview.empty())
-                    std::cout << "[app] custom freeplay: " << map.previewFile().string()
-                              << " not read (a PNG, a JPEG, or a BMP of 4, 8, 24 or 32 bits)" << std::endl;
-                choices.push_back(std::move(choice));
-            }
             // A game none of whose slots the setup starts offers no map (the
             // player page leaves such a player out; a setup changed since it
             // was read is said here).
             const bool starts = freeplayStarts(player);
             menu.mapRows = col::freeplayMapRows(choices, player.name, kMapsFolder, starts,
                                                 !starts && mapSlotOf(player.id) ? kNoSlotStarts : std::string());
+            // The rider row under the game's name, over the levels (when the page has any to start).
+            if (starts && !choices.empty() && !freeplayRiders(player.id).empty() && !menu.mapRows.empty())
+                menu.mapRows.insert(menu.mapRows.begin() + 1, riderRow(collection, player));
             menu.mapRows.push_back(folderRow(menu, "Open Maps Folder", kMapsFolder, collection.supportDir / kMapsFolder,
                                              "Put a map's folder in it."));
-            menu.mapsPage = col::pageLayout(MenuScreen::kWidth, MenuScreen::kHeight, menu.mapRows.size(), true);
+            // (the picture's box only when a row has a picture: the games' own levels have none)
+            bool pictures = false;
+            for (const col::SettingsRow &row : menu.mapRows)
+                pictures = pictures || row.picture != nullptr;
+            menu.mapsPage = col::pageLayout(MenuScreen::kWidth, MenuScreen::kHeight, menu.mapRows.size(), pictures);
             menu.mapsFor = game;
-            std::cout << "[app] custom freeplay: " << menu.maps.size() << " map(s) in " << sharedModsFolder(collection).string() << " and "
-                      << (collection.supportDir / kMapsFolder).string() << ", listed for " << player.id << std::endl;
+            std::cout << "[app] custom freeplay: listed for " << player.id << ": " << stockListed << " stock level(s) and " << own
+                      << " map(s) of the player's (" << sharedModsFolder(collection).string() << ", "
+                      << (collection.supportDir / kMapsFolder).string() << "); " << leftOut.size() << " stock level(s) left out"
+                      << std::endl;
+            for (const std::string &line : leftOut)
+                std::cout << "[app] custom freeplay:   left out for " << player.id << ": " << line << std::endl;
         }
 
         // The map made into `player`'s files for the boot about to start
@@ -4305,11 +4580,16 @@ namespace zx_app
                     tiles.back().lastPlayed = menu.tiles[i].lastPlayed;
             }
             menu.tiles = std::move(tiles);
-            // Custom Freeplay's players: the games whose maps start now.
+            // Custom Freeplay's players: the games set up whose maps start
+            // now (a game not set up has no player to start and lends the
+            // list no level).
             menu.players.clear();
             menu.playersNote.clear();
+            menu.gamesSetUp = 0;
             for (size_t i = 0; i < kGameCount; ++i)
-                if (freeplayStarts(kGamesInOrder[i]))
+                if (!(*games)[i].installed)
+                    continue;
+                else if (++menu.gamesSetUp; freeplayStarts(kGamesInOrder[i]))
                     menu.players.push_back(static_cast<int>(i));
                 else if (mapSlotOf(kGamesInOrder[i].id))
                     menu.playersNote += (menu.playersNote.empty() ? "" : " ") + std::string(kGamesInOrder[i].name) + kPlayerNeeds;
@@ -4714,7 +4994,24 @@ namespace zx_app
                 menu.gameRows.push_back(std::move(row));
             };
             transfer("Export to a File", "Every game's saves and settings in one file.", true);
-            transfer("Import From a File", "Saves and settings from an export file.", false);
+            // (this app's own file: a PS2 save comes in on the Save Profiles page, which the help names)
+            transfer("Import From a File", "This app's own export file. A PS2 save: Save Profiles > Import a PS2 Save.", false);
+            // Keep Files (collection/keep_files.h): where all of it is kept,
+            // the user's folder or one beside the app. The other choice
+            // moves it there and the app starts again (startKeepFiles); a
+            // choice refused changes nothing and the row's help says why.
+            if (offered(Need::KeepFilesChoice, platformInstalled()) && portableModeApplies())
+            {
+                col::SettingsRow keep;
+                keep.kind = col::SettingsRow::Choice;
+                keep.label = "Keep Files";
+                keep.choices = {"Your User Folder", "Beside the App"};
+                // (one line of the page, as every help is: the question before the move says the rest)
+                keep.help = menu.keepFilesWhy.empty() ? "Where your settings, saves, games and mods are kept." : menu.keepFilesWhy;
+                keep.current = []() { return filesPlaceNow(filesFolders(g_argv0)) == FilesPlace::BesideApp ? 1 : 0; };
+                keep.apply = [&menu](int value) { menu.request = {MenuScreen::Request::KeepFiles, value}; };
+                menu.gameRows.push_back(std::move(keep));
+            }
             menu.gamesPage = col::pageLayout(MenuScreen::kWidth, MenuScreen::kHeight, menu.gameRows.size());
         }
 
@@ -5072,12 +5369,70 @@ namespace zx_app
         }
 
         // A Games page row's request, between frames.
+        // Keep Files chosen (collection/keep_files.h). Refused: nothing is
+        // changed, and the reason is on the notice line and the row's help.
+        // Else asked about once (a menu script's choice is its yes) and
+        // prepared as a job: across volumes the checked copy, its progress
+        // shown, Escape stops it. Prepared, the app quits and starts again
+        // (g_filesMoveRestart), and that start moves the files
+        // (applyPortableMode) while none of them is open.
+        void startKeepFiles(MenuScreen &menu, FilesPlace to)
+        {
+            const FilesFolders folders = filesFolders(g_argv0);
+            const FilesSystem system = hostFilesSystem();
+            const MovePlan plan = planMove(folders, to, system);
+            const std::string why = plan.ok() || plan.refusal == MovePlan::Refusal::AlreadyThere ? std::string() : plan.why;
+            if (std::exchange(menu.keepFilesWhy, why) != why)
+                buildGameRows(menu);
+            if (!plan.ok())
+            {
+                std::cout << "[app] keep files: refused: " << plan.why << (plan.where.empty() ? "" : " (" + plan.where + ")") << std::endl;
+                menu.notice = plan.why;
+                return;
+            }
+            const bool beside = to == FilesPlace::BesideApp;
+            const std::string where = utf8Of(plan.into);
+            if (menu.script.empty() &&
+                !platform::ask(beside ? "Keep your files beside the app?" : "Keep your files in your user folder?",
+                               (plan.files == 0 ? "Your settings, saves, set-up games and mods will be kept in "
+                                : plan.rename   ? "Your settings, saves, set-up games and mods (" + sizeText(plan.bytes) + ") move to "
+                                                : "Your settings, saves, set-up games and mods (" + sizeText(plan.bytes) +
+                                                      ") are copied, checked and then moved to ") +
+                                   where + ". The app starts again.",
+                               "Move", "Cancel"))
+                return;
+            std::cout << "[app] keep files: " << (beside ? "beside the app" : "the user's folder") << ": " << plan.files << " files, "
+                      << plan.bytes << " bytes, " << (plan.rename ? "one volume (a rename)" : "two volumes (a checked copy)") << ", from "
+                      << utf8Of(plan.from) << " to " << where << std::endl;
+            startJob(menu, "Moving your files", [folders, plan, system](SetupJob &job)
+            {
+                std::string error;
+                const SetupProgressFn report = job.reporter();
+                const bool ready = prepareMove(folders, plan, system, [&report](const MoveProgress &p)
+                {
+                    return report(SetupProgress{"Copying your files", p.file, p.done, p.total});
+                }, &error);
+                if (!ready)
+                    std::cout << "[app] keep files: not moved: " << (error.empty() ? "stopped" : error) << std::endl;
+                std::lock_guard lock(job.mutex);
+                job.filesMoveReady = ready;
+                job.messages.push_back(ready           ? "Your files move as the app starts again."
+                                       : error.empty() ? "Stopped. Your files are where they were."
+                                                       : "Not moved: " + error);
+            });
+        }
+
         void runRequest(MenuScreen &menu)
         {
             const MenuScreen::Request request = std::exchange(menu.request, {});
             if (request.kind == MenuScreen::Request::SetUpFound)
             {
                 startFoundSetup(menu);
+                return;
+            }
+            if (request.kind == MenuScreen::Request::KeepFiles)
+            {
+                startKeepFiles(menu, request.game == 1 ? FilesPlace::BesideApp : FilesPlace::UserFolder);
                 return;
             }
             if (request.kind == MenuScreen::Request::None || request.game < 0 || request.game >= static_cast<int>(kGameCount))
@@ -5114,6 +5469,7 @@ namespace zx_app
                 }
                 break;
             case MenuScreen::Request::SetUpFound:
+            case MenuScreen::Request::KeepFiles:
             case MenuScreen::Request::None:
                 break;
             }
@@ -5246,21 +5602,160 @@ namespace zx_app
                 std::cerr << "[app] could not write " << file.string() << std::endl;
         }
 
+        // Whether a game's profile has a save: its file, or for the Career
+        // profile a save in a card folder, which the game's first start
+        // copies in as Career's (engine/host/save_files.h).
+        bool profileHasSave(const AppPaths &paths, const GameProfile &game, const std::string &profile)
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(col::profileSave(paths.savesDir, profile), ec))
+                return true;
+            if (zx::saves::safeFileName(profile, col::kDefaultProfile) != col::kDefaultProfile)
+                return false;
+            const std::string folder = cardSaveNamesOf(game).folder;
+            return !folder.empty() && (std::filesystem::exists(paths.memcardSlot1 / folder, ec) ||
+                                       std::filesystem::exists(paths.memcardSlot2 / folder, ec));
+        }
+
+        // A picked file's bytes (a path, or Android's document): false for
+        // one that cannot be read or is larger than any card.
+        bool readPickedFile(const std::string &pick, std::vector<uint8_t> &bytes)
+        {
+            constexpr Sint64 kMostBytes = 128 * 1024 * 1024;
+            SDL_IOStream *in = SDL_IOFromFile(pick.c_str(), "rb");
+            if (!in)
+                return false;
+            const Sint64 size = SDL_GetIOSize(in);
+            bool read = size > 0 && size <= kMostBytes;
+            if (read)
+            {
+                bytes.resize(static_cast<size_t>(size));
+                read = SDL_ReadIO(in, bytes.data(), bytes.size()) == bytes.size();
+            }
+            SDL_CloseIO(in);
+            return read;
+        }
+
+        // Why a file gave no save of the game, for the notice line (one line
+        // of the menu: short). A save of another region's disc is said as
+        // that: the games find their save by its folder's name, which starts
+        // with the disc's code (BASLUS-20327...), so only the US discs' saves
+        // are theirs.
+        std::string noSaveLine(const GameProfile &game, const std::vector<uint8_t> &file, const std::string &folder,
+                               const std::string &error)
+        {
+            constexpr size_t kCode = 12; // "BA" and the disc's code, "SLUS-20327"
+            const std::vector<std::string> held = cardSaveNames(file);
+            if (held.empty() || folder.size() <= kCode || std::find(held.begin(), held.end(), folder) != held.end())
+                return "Not imported: " + error + ".";
+            const std::string code = folder.substr(2, kCode - 2);
+            for (const std::string &name : held)
+                if (name.size() > kCode && name.compare(kCode, std::string::npos, folder, kCode, std::string::npos) == 0)
+                    return "Not imported: a " + name.substr(2, kCode - 2) + " save. The game here is " + code + " (US).";
+            return "Not imported: no " + std::string(col::shortGameName(game.id)) + " (" + code + ") save in that file.";
+        }
+
+        // A PS2 save's file (a memory card image, or one save's .psu, .max
+        // or .cbs: collection/card_import.h) imported as a career of `game`:
+        // into the profile its next start plays when that has no save, else
+        // into a new profile (New Save Profile's name), which is then the
+        // one chosen. Never over a save. The game's other save folders in
+        // the file (DM2's park and replay libraries) go where the first
+        // start's import puts them (<saves>/PCSX2 card: the game's own
+        // import brings them in and replaces none). A file with no save of
+        // this game changes nothing. The notice says what happened.
+        void importPs2Save(MenuScreen &menu, AppState &state, const AppPaths &collection, const GameProfile &game,
+                           const std::string &pick)
+        {
+            const std::string shortName = col::shortGameName(game.id);
+            const CardSaveNames names = cardSaveNamesOf(game);
+            std::vector<uint8_t> file;
+            if (names.folder.empty() || !readPickedFile(pick, file))
+            {
+                std::cout << "[app] import " << pick << ": " << game.id << ": the file cannot be read" << std::endl;
+                menu.notice = "Not imported: the file cannot be read.";
+                return;
+            }
+            const AppPaths paths = gamePaths(collection, game);
+            const std::string chosen = gameSettings(state, collection, game).saveProfile;
+            const std::string profile = profileHasSave(paths, game, chosen)
+                                            ? col::freeProfileName(col::listProfiles(paths.savesDir, {chosen, col::kUnlockedProfile}), col::kDefaultProfile)
+                                            : chosen;
+            const std::filesystem::path saveFile = col::profileSave(paths.savesDir, profile);
+            std::string error;
+            if (!importCardSaveToFile(file, names.folder, saveFile, false, &error, names.dataFile))
+            {
+                std::cout << "[app] import " << pick << ": " << game.id << ": " << error << " (nothing changed)" << std::endl;
+                menu.notice = noSaveLine(game, file, names.folder, error);
+                return;
+            }
+            std::cout << "[app] import " << pick << ": " << game.id << " " << names.folder << " into the profile " << profile << " ("
+                      << saveFile.string() << ")" << std::endl;
+            if (!names.others.empty())
+            {
+                std::string why;
+                for (const std::string &folder : importCardFolders(file, names.others, paths.savesDir / zx::saves::kPcsx2CardFolder, true, &why))
+                    std::cout << "[app] import " << pick << ": " << folder << " too" << std::endl;
+                if (!why.empty())
+                    std::cerr << "[app] import " << pick << ": " << why << std::endl;
+            }
+            if (profile != chosen)
+                chooseSaveProfile(state, collection, game, profile);
+            menu.notice = shortName + ": " + profile + ", the imported save, from its next start.";
+            menu.profilesChanged = true;
+        }
+
+        // The files a game's Import a PS2 Save row was given (askForSave), imported.
+        void takePickedSaves(MenuScreen &menu, AppState &state, const AppPaths &collection)
+        {
+            std::vector<std::pair<int, std::string>> picks;
+            {
+                std::lock_guard lock(g_savePicks.mutex);
+                picks = std::exchange(g_savePicks.picks, {});
+            }
+            for (const auto &[game, pick] : picks)
+                if (game >= 0 && game < static_cast<int>(kGameCount))
+                    importPs2Save(menu, state, collection, kGamesInOrder[static_cast<size_t>(game)], pick);
+        }
+
         // The Save Profiles page: for each game a heading, then Save Profile
         // (the career its next start plays: each <profile>.sav in its Saves
-        // folder and the one its settings.ini names, Career first), New Save
-        // Profile (the first free "Career N", chosen) and Copy Save Profile
-        // (the chosen one's save and time played copied to "<profile>
-        // copy", chosen). A change says so on the notice line and makes the
-        // rows again.
+        // folder and the one its settings.ini names, Career first, and last
+        // Everything Unlocked, a career the app brings: below), New Save
+        // Profile (the first free "Career N", chosen), Import a PS2 Save
+        // (importPs2Save: a PCSX2 card found in its usual folder, or a file
+        // the player picks) and Copy Save Profile (the chosen one's save and
+        // time played copied to "<profile> copy", chosen). A change says so
+        // on the notice line and makes the rows again.
+        //
+        // Everything Unlocked (col::kUnlockedProfile): a save the game itself
+        // wrote after its own Unlock Everything (Settings > Gameplay >
+        // CHEATS), kept in the app (collection/unlocked_saves.h) and written
+        // as that profile's save when it is first chosen and has none. A
+        // profile of that name that has a save is the player's and is left as
+        // it is; nobody's career is changed.
         void refreshSaveProfiles(MenuScreen &menu, AppState &state, const AppPaths &collection)
         {
             menu.profileRows.clear();
-            for (const GameProfile &game : kGamesInOrder)
+            for (size_t index = 0; index < kGameCount; ++index)
             {
+                const GameProfile &game = kGamesInOrder[index];
                 const std::filesystem::path saves = gamePaths(collection, game).savesDir;
                 const std::string chosen = gameSettings(state, collection, game).saveProfile;
-                const std::vector<std::string> names = col::listProfiles(saves, {chosen});
+                std::vector<std::string> names = col::listProfiles(saves, {chosen});
+                const auto sameProfile = [](const std::string &a, const std::string &b)
+                {
+                    return lowerAscii(zx::saves::safeFileName(a, col::kDefaultProfile)) == lowerAscii(zx::saves::safeFileName(b, col::kDefaultProfile));
+                };
+                if (col::hasUnlockedSave(game.id))
+                {
+                    // (last, after the player's own; theirs of that name, if they have one, is the one listed)
+                    const auto theirs = std::find_if(names.begin(), names.end(), [&](const std::string &name) { return sameProfile(name, col::kUnlockedProfile); });
+                    const std::string name = theirs == names.end() ? std::string(col::kUnlockedProfile) : *theirs;
+                    if (theirs != names.end())
+                        names.erase(theirs);
+                    names.push_back(name);
+                }
                 col::SettingsRow heading;
                 heading.kind = col::SettingsRow::Heading;
                 heading.label = game.name;
@@ -5271,16 +5766,40 @@ namespace zx_app
                 profile.label = "Save Profile";
                 profile.choices = names;
                 profile.help = "The career it plays from its next start: each profile is one of its own.";
+                // (DM2 keeps its Xbox levels' career beside the save, <profile>.XboxLevels.career, written with the
+                // Xbox disc's extras set up: the app's save was made without, so those levels are locked in it)
+                if (std::string_view(game.id) == "dm2" && col::hasUnlockedSave(game.id) && sameProfile(chosen, col::kUnlockedProfile) &&
+                    !zx::app::extras::recordedExtras(gameFolder(game)).empty())
+                    profile.help = "All of the PS2 game. The Xbox levels your extras disc adds stay locked in it.";
                 int at = 0;
                 for (size_t i = 0; i < names.size(); ++i)
-                    if (zx::saves::safeFileName(names[i], col::kDefaultProfile) == zx::saves::safeFileName(chosen, col::kDefaultProfile))
+                    if (sameProfile(names[i], chosen))
                         at = static_cast<int>(i);
                 profile.current = [at]() { return at; };
-                profile.apply = [&menu, &state, &collection, &game, names](int value)
+                profile.apply = [&menu, &state, &collection, &game, names, saves, sameProfile](int value)
                 {
                     if (value < 0 || value >= static_cast<int>(names.size()))
                         return;
-                    chooseSaveProfile(state, collection, game, names[static_cast<size_t>(value)]);
+                    const std::string &name = names[static_cast<size_t>(value)];
+                    std::error_code ec;
+                    if (sameProfile(name, col::kUnlockedProfile) && col::hasUnlockedSave(game.id) &&
+                        !std::filesystem::exists(col::profileSave(saves, name), ec))
+                    {
+                        // Its save, the first time it is chosen.
+                        std::string error;
+                        if (!col::writeUnlockedSave(game.id, saves, name, &error))
+                        {
+                            std::cerr << "[app] saves: " << game.id << ": " << name << " is not made: " << error << std::endl;
+                            menu.notice = std::string(col::shortGameName(game.id)) + ": " + name + " could not be made.";
+                            menu.profilesChanged = true; // (the choice shown goes back to the one it plays)
+                            return;
+                        }
+                        std::cout << "[app] saves: " << game.id << ": " << name << " made (" << col::profileSave(saves, name).string() << ")" << std::endl;
+                        menu.notice = name + ": a career with it all open, from its next start.";
+                    }
+                    else
+                        menu.notice.clear(); // (an earlier choice's or import's line is not this profile's)
+                    chooseSaveProfile(state, collection, game, name);
                     menu.profilesChanged = true;
                 };
                 menu.profileRows.push_back(std::move(profile));
@@ -5298,6 +5817,32 @@ namespace zx_app
                     return col::MenuAction{};
                 };
                 menu.profileRows.push_back(std::move(create));
+
+                // A save from a console or PCSX2 (importPs2Save): the card
+                // PCSX2's usual folder holds, asked about first, else a file.
+                col::SettingsRow import;
+                import.kind = col::SettingsRow::Action;
+                import.label = "Import a PS2 Save";
+                import.help = "A PCSX2 card (.ps2) or a .psu, .max or .cbs save. No save is replaced.";
+                import.activate = [&menu, &game, index]()
+                {
+                    const std::string folder = cardSaveNamesOf(game).folder;
+                    const std::vector<std::filesystem::path> cards =
+                        menu.scriptPicks.empty() ? findPcsx2CardsWithSave(folder, getEnv) : std::vector<std::filesystem::path>();
+                    // (ZX_PCSX2_CARD_YES: the question's yes, for automation; a headless run asks nobody)
+                    if (!cards.empty() &&
+                        (envSet("ZX_PCSX2_CARD_YES") ||
+                         (!headlessHost() &&
+                          platform::ask("Import a PS2 Save",
+                                        "A " + std::string(game.name) + " save is on the PCSX2 memory card \"" + utf8Of(cards.front().filename()) +
+                                            "\". Your PCSX2 card stays as it is.",
+                                        "Import", "Choose a File"))))
+                        keepSavePick(static_cast<int>(index), utf8Of(cards.front()));
+                    else if (!askForSave(static_cast<int>(index), menu.scriptPicks))
+                        menu.notice = "There is no window for a file dialog.";
+                    return col::MenuAction{};
+                };
+                menu.profileRows.push_back(std::move(import));
 
                 col::SettingsRow copy;
                 copy.kind = col::SettingsRow::Action;
@@ -5388,7 +5933,7 @@ namespace zx_app
                 profiles.kind = col::SettingsRow::Page;
                 profiles.label = "Save Profiles";
                 profiles.opens = col::MenuPage::SaveProfiles;
-                profiles.help = "Each game's careers: which one it plays, a new one, a copy.";
+                profiles.help = "Each game's careers: the one it plays, a new one, a PS2 save, a copy.";
                 menu.rows.push_back(std::move(profiles));
             }
             {
@@ -5691,7 +6236,7 @@ namespace zx_app
                 menu.hint = padHint(padUsed);
             else if (frame.touched)
                 menu.hint = col::HintDevice::Touch;
-            else if (!keys.empty() || std::fabs(frame.mouseDx) + std::fabs(frame.mouseDy) > 12.0f)
+            else if ((!keys.empty() && !frame.back) || std::fabs(frame.mouseDx) + std::fabs(frame.mouseDy) > 12.0f)
                 menu.hint = col::HintDevice::Keyboard; // (the mouse too: a clear move, as the game's prompts take it)
             {
                 // (game:<id> steps: the cards by id, left to right, and the one chosen)
@@ -6135,6 +6680,14 @@ namespace zx_app
             }
         }
 
+        // Whether the menu has the Custom Freeplay tile: the setting on (its
+        // default) and a game set up (the tile's lists are the set-up
+        // games' players and levels: none, nothing to offer).
+        bool freeplayTile(const AppState &state, const MenuScreen &menu)
+        {
+            return state.settings.customFreeplay && menu.gamesSetUp > 0;
+        }
+
         // The menu until a game is chosen or the app quits.
         void runMenu(AppState &state, const AppPaths &collection, col::Shell &shell, MenuScreen &menu)
         {
@@ -6144,8 +6697,12 @@ namespace zx_app
             ps2_host::clearExitToMenu();
             refreshLastPlayed(menu, collection); // the game just left may have saved
             refreshMods(menu, state, collection);
-            shell.setFreeplay(state.settings.customFreeplay);
+            shell.setFreeplay(freeplayTile(state, menu));
             shell.setFreeplayPlayers(menu.players);
+            // Back from a level started on the map page: the page again, its
+            // rows read now (a developer's --map boot had none before it).
+            if (shell.page() == col::MenuPage::FreeplayMap)
+                refreshMaps(menu, collection, shell.freeplayGame());
             menu.layout = tilesLayout(shell);
             std::cout << "[app] menu (visit " << menu.visits << ", on "
                       << (shell.selection() == shell.freeplayItem() ? "custom freeplay"
@@ -6280,10 +6837,11 @@ namespace zx_app
                 windowFrame(state);
                 cleanTopScreenMenuRow(menu, state);
                 zx::settings::runPending();
-                if (shell.freeplay() != state.settings.customFreeplay)
+                if (const bool tile = freeplayTile(state, menu); shell.freeplay() != tile)
                 {
-                    // The setting changed on the Settings page: the tile comes or goes.
-                    shell.setFreeplay(state.settings.customFreeplay);
+                    // The setting changed on the Settings page, or the first
+                    // game was set up on the Games page: the tile comes or goes.
+                    shell.setFreeplay(tile);
                     menu.layout = tilesLayout(shell);
                 }
                 shell.setFreeplayPlayers(menu.players); // (the setup changed on the Games page: read with the front end)
@@ -6341,6 +6899,8 @@ namespace zx_app
                             parts = menu.job->parts;
                             where = menu.job->where;
                             imported = menu.job->settingsImported;
+                            // (Keep Files: prepared; the app quits now and its next start moves the files)
+                            g_filesMoveRestart = g_filesMoveRestart || menu.job->filesMoveReady;
                         }
                         if (imported)
                             useImportedSettings(state);
@@ -6410,6 +6970,7 @@ namespace zx_app
                         if (!takeDroppedMod(menu, collection, pathFromUtf8(path), true))
                             places.push_back(pathFromUtf8(path));
                     takePickedMods(menu, collection); // (Add Mod...'s)
+                    takePickedSaves(menu, state, collection); // (Import a PS2 Save's)
                     runInstalls(menu, state, collection, shell);
                     {
                         std::lock_guard lock(g_dialogPicks.mutex);
@@ -6462,12 +7023,17 @@ namespace zx_app
                     std::cout << "[app] menu: Settings... from the app menu" << std::endl;
                     shell.showPage(col::MenuPage::Settings);
                 }
+                if (ps2_host::input().back && shell.backLeaves())
+                {
+                    std::cout << "[app] menu: Back at the top: to the background" << std::endl;
+                    ps2_host::leaveToSystem();
+                }
                 const MenuPlace before(shell);
                 col::MenuAction action = shell.input(in, layoutOf(), rowsOf(), pageOf());
                 // (the update's news on the notice line; in place: the app quits, to start again at its quit)
                 if (std::string news = appUpdater().takeNotice(); !news.empty())
                     menu.notice = std::move(news);
-                if (appUpdater().restartWanted() && action.kind == col::MenuAction::None)
+                if ((appUpdater().restartWanted() || g_filesMoveRestart) && action.kind == col::MenuAction::None)
                     action.kind = col::MenuAction::Quit;
                 if (menu.afterUpdate)
                     action = *std::exchange(menu.afterUpdate, std::nullopt);
@@ -6666,8 +7232,22 @@ namespace zx_app
 #if defined(ZX_PGO_GENERATE)
             __llvm_profile_write_file();
 #endif
+            // (Keep Files: the app again, to move the files at its start. This one's log is closed first: it is one
+            // of the files to move, and a folder with an open file in it cannot be renamed on Windows. An update's
+            // own restart, below, serves as well.)
+            const zx::collection::UpdatePlatform again = g_filesMoveRestart ? platform::updatePlatform(g_argv0) : zx::collection::UpdatePlatform{};
+            const bool updated = appUpdater().restartWanted();
+            if (g_filesMoveRestart)
+            {
+                std::cout << "[app] keep files: "
+                          << (again.relaunch || updated ? "the app starts again and moves them" : "open the app again: your files move as it starts")
+                          << std::endl;
+                closeLogFile();
+            }
             // (an update in place: the new copy started once this one is down)
             appUpdater().relaunchAtQuit(g_appSettingsFile);
+            if (g_filesMoveRestart && !updated && again.relaunch)
+                again.relaunch();
             std::fflush(stdout);
             std::_Exit(status);
         }
@@ -7019,11 +7599,13 @@ namespace zx_app
             char stamp[64] = {};
             std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
             std::cout << "[app] " << ZX_APP_NAME << " " << appVersion() << " started " << stamp << "\n"
+                      << "[app] build: " << appBuild() << "\n"
                       << (kCollection ? "[app] game: " + std::string(g_game->id) + " (" + g_game->title + ")\n" : std::string())
                       << "[app] support folder: " << state.paths.supportDir.string() << "\n"
                       << "[app] settings: " << state.paths.settingsFile.string() << (hadSettings ? "" : " (new)") << std::endl;
             for (const std::string &warning : warnings)
                 std::cout << "[app] settings.ini " << warning << std::endl;
+            reportFilesMove();
             if (!hadSettings)
                 saveSettingsNow(state);
             const BootResult result = bootGame(state, appPaths, *g_game, gamepadMappings, true);
@@ -7048,10 +7630,29 @@ namespace zx_app
             char stamp[64] = {};
             std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
             std::cout << "[app] " << ZX_APP_NAME << " " << appVersion() << " started " << stamp << "\n"
+                      << "[app] build: " << appBuild() << "\n"
                       << "[app] support folder: " << appPaths.supportDir.string() << "\n"
                       << "[app] settings: " << g_appSettingsFile.string() << (hadSettings ? "" : " (new)") << std::endl;
             for (const std::string &warning : warnings)
                 std::cout << "[app] settings.ini " << warning << std::endl;
+            reportFilesMove();
+            // Custom Freeplay's default became on (1.5.0): once, an off the
+            // file has from the old default is turned on (collection/maps.h
+            // freeplayTileDefaultApplied); after that the setting is the
+            // player's own.
+            if (const std::filesystem::path picks = appPaths.supportDir / kFreeplayPicksFile; !freeplayTileDefaultApplied(picks))
+            {
+                const bool wasOff = hadSettings && !state.settings.customFreeplay;
+                if (wasOff)
+                {
+                    state.settings.customFreeplay = true;
+                    saveSettingsNow(state);
+                }
+                const bool marked = markFreeplayTileDefaultApplied(picks);
+                std::cout << "[app] custom freeplay: the tile is on by default now"
+                          << (wasOff ? ": the off settings.ini had (the old default) turned on, this once" : "")
+                          << (marked ? "" : " (not noted in " + picks.string() + ": asked again at the next start)") << std::endl;
+            }
         }
         prepareHost();
         {
@@ -7076,7 +7677,7 @@ namespace zx_app
 
         MenuScreen menu;
         loadMenu(menu, state, appPaths);
-        col::Shell shell(kGameCount, state.settings.customFreeplay);
+        col::Shell shell(kGameCount, freeplayTile(state, menu));
         menu.layout = tilesLayout(shell);
         const std::string wantedMap = developerMap(argc, argv);
         const std::string wantedPlayback = developerPlayback(argc, argv);
@@ -7102,8 +7703,9 @@ namespace zx_app
             // it was made in another game).
             menu.maps = listMenuMaps(appPaths);
             int index = -1;
+            // (a map by its folder's name; a stock level by its game and folder, "dm2/WOODWARD")
             for (size_t i = 0; i < menu.maps.size(); ++i)
-                if (lowerAscii(menu.maps[i].folderName) == lowerAscii(wantedMap))
+                if (lowerAscii(menu.maps[i].stock ? menu.maps[i].where : menu.maps[i].folderName) == lowerAscii(wantedMap))
                     index = static_cast<int>(i);
             if (index < 0)
                 std::cerr << "[app] --map " << wantedMap << ": no such map in " << sharedModsFolder(appPaths).string() << " or "

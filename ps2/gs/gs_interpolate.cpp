@@ -1,11 +1,13 @@
 // Frame interpolation's arithmetic (gs/gs_interpolate.h).
 #include "gs/gs_interpolate.h"
+#include "gs/gs_display_clock.h"
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace zx::gs_interpolate
 {
@@ -140,35 +142,46 @@ namespace zx::gs_interpolate
 
     namespace
     {
-        std::atomic<uint64_t> g_vblankTick{0};
-        std::atomic<int64_t> g_vblankNs{0};
-        std::atomic<int64_t> g_vblankPeriodNs{16683333};
+        // (the EE thread writes it 60 times a second, the window thread reads it at every refresh)
+        std::mutex g_vblankMutex;
+        VblankClock g_vblankClock;
+        VblankPeriod g_vblankPeriod;
+    }
+
+    bool oldDisplayClock()
+    {
+        static const bool old = []
+        {
+            const char *v = std::getenv("ZX_INTERP_CLOCK");
+            return v && std::strcmp(v, "old") == 0;
+        }();
+        return old;
     }
 
     void noteVblank(uint64_t tick, std::chrono::steady_clock::time_point at)
     {
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
-        const uint64_t lastTick = g_vblankTick.load(std::memory_order_relaxed);
-        const int64_t lastNs = g_vblankNs.load(std::memory_order_relaxed);
-        if (lastNs != 0 && tick == lastTick + 1u)
+        std::lock_guard<std::mutex> lock(g_vblankMutex);
+        VblankClock &c = g_vblankClock;
+        if (c.tickNs != 0 && tick == c.tick + 1u)
         {
-            // (a paced vblank is 16.7 ms after the last; a stall or an unpaced burst is not a period)
-            const int64_t dt = now - lastNs;
-            int64_t period = g_vblankPeriodNs.load(std::memory_order_relaxed);
-            if (dt * 4 > period * 3 && dt * 4 < period * 5)
-                g_vblankPeriodNs.store(period + (dt - period) / 32, std::memory_order_relaxed);
+            if (!oldDisplayClock())
+                g_vblankPeriod.interval(now - c.tickNs);
+            else if (const int64_t dt = now - c.tickNs, period = g_vblankPeriod.periodNs; dt * 4 > period * 3 && dt * 4 < period * 5)
+                g_vblankPeriod.periodNs = period + (dt - period) / 32;
         }
-        g_vblankNs.store(now, std::memory_order_relaxed);
-        g_vblankTick.store(tick, std::memory_order_release);
+        else
+            std::fill(c.times, c.times + VblankClock::kTimes, 0); // (not the next one: the times kept are of another run of ticks)
+        c.periodNs = g_vblankPeriod.periodNs;
+        c.tickNs = now;
+        c.tick = tick;
+        c.times[tick % VblankClock::kTimes] = now;
     }
 
     VblankClock vblankClock()
     {
-        VblankClock c;
-        c.tick = g_vblankTick.load(std::memory_order_acquire);
-        c.tickNs = g_vblankNs.load(std::memory_order_relaxed);
-        c.periodNs = g_vblankPeriodNs.load(std::memory_order_relaxed);
-        return c;
+        std::lock_guard<std::mutex> lock(g_vblankMutex);
+        return g_vblankClock;
     }
 
     void multiply(const Matrix &a, const Matrix &b, Matrix &o)

@@ -65,6 +65,15 @@ namespace game::dm2
         constexpr uint32_t kCameraPointKind = zge::nameHashOf("CameraPos");
         constexpr uint32_t kIdleCameraName = zge::nameHashOf("idle");
 
+        // A map made from another game's level (ZX_MAP_DRAW_ROOM=1): its own
+        // far clip, not the one of the level whose place it has (Woodward
+        // Camp's 230 m cut off the Civic Center's far side).
+        bool levelOfAnotherGame()
+        {
+            const char *on = zx::boot::text("ZX_MAP_DRAW_ROOM");
+            return on && on[0] == '1';
+        }
+
         bool levelCameraPointsOn()
         {
             const char *on = zx::boot::text("ZX_DM2_LEVEL_CAMERA_POINTS");
@@ -517,6 +526,8 @@ namespace game::dm2
         globalsFogColour(fogColour);
         globalsFogStart(fogStart);
         *g_farClip = (*g_levelFarClips)[*g_sessionLevel];
+        if (levelOfAnotherGame())
+            *g_farClip = 0.0f;
         if (*g_farClip == 0.0f)
             globalsFarClip(ee::Ptr<ee::Float>(sym::g_farClip));
         if (*g_farClip < kLeastFarClip)

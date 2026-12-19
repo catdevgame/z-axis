@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 class PS2Machine;
 
@@ -51,6 +52,11 @@ namespace zge_host::photo
         // when the player leaves (Back, Esc) or requestExit was called:
         // the caller then puts its game back and calls end().
         bool frame();
+        // For checks (ZX_PHOTO_VIEWS=<file>, a line a place: x y z yaw pitch
+        // fov in the level's units and degrees, # a comment): ZX_CONTROL's
+        // `set photo.view N` holds the camera at the file's Nth place (from
+        // 1), however far from the player; 0 gives it back to the player.
+        // The same places in a level of two games: tools/checks/level_sheets.py.
         // The game's input back, no filter, and the notice cleared (unless
         // the game left photo mode some other way: the level ended).
         void end(bool clearNotice = true);
@@ -84,6 +90,7 @@ namespace zge_host::photo
         void status(const std::string &line);
         void applyPreset();
         void showGrid();
+        void readViews();
 
         PS2Machine *runtime_ = nullptr;
         Translate translate_ = nullptr;
@@ -98,6 +105,8 @@ namespace zge_host::photo
         zx::photo::FreeCamera camera_;
         zx::photo::FreeCamera cameraStart_;
         std::atomic<float> roll_{0.0f};
+        std::vector<zx::photo::FreeCamera> views_; // ZX_PHOTO_VIEWS, read at the install
+        std::atomic<int> view_{0};                 // the place held, from 1; 0 none
         size_t preset_ = 0;
         // The full help, at the start for a while and when asked (H); else
         // one line saying how to get it.

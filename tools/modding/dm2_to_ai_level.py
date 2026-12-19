@@ -334,7 +334,8 @@ class Dm2ToAi(C.Converter):
         globals_point = next((p for p in dat.points if p.kind == W.GLOBALS and len(p.tags) >= 12), None)
         if globals_point is not None and any(pl.sky for pl in self.placements):
             clear, fog = tuple(globals_point.tags[4:7]), tuple(globals_point.tags[8:11])
-            self.globals = self.SKY.globals_for(C.SkyLook(zenith=clear, horizon=fog))
+            # (no fog: DM2 draws none)
+            self.globals = self.SKY.globals_from(C.SourceGlobals(clear), C.SkyLook(zenith=clear, horizon=fog))
         for p in dat.points:
             if p.kind != W.SPAWN:
                 continue

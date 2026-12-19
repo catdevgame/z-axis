@@ -1,5 +1,6 @@
 #include "MiniTest.h"
 #include "collection/settings.h"
+#include "gs/gs_display_clock.h"
 #include "gs/gs_interpolate.h"
 
 #include <algorithm>
@@ -264,6 +265,105 @@ void register_gs_interpolate_tests()
             t.IsTrue(std::fabs(gi::alphaBetween(100, 102, 101.0) - 0.5f) < 1e-6f, "a 30 fps frame: half way at one tick");
             t.Equals(gi::alphaBetween(100, 101, 99.0), 0.0f, "clamped below");
             t.Equals(gi::alphaBetween(100, 101, 102.0), 1.0f, "clamped above");
+        });
+
+        tc.Run("the display time never runs past the next vblank, and a vblank's time is the one seen", [](TestCase &t)
+        {
+            gi::VblankClock c;
+            c.tick = 100;
+            c.tickNs = 1000000000;
+            c.periodNs = 16000000;
+            t.IsTrue(std::fabs(c.tickAt(1000000000 + 40000000) - 101.0) < 1e-9, "a stall: held at the next vblank");
+            t.Equals(c.timeOf(98), int64_t{1000000000 - 2 * 16000000}, "a vblank not kept: by the period");
+            c.times[98 % gi::VblankClock::kTimes] = 960000000;
+            t.Equals(c.timeOf(98), int64_t{960000000}, "a vblank kept: as seen");
+            t.IsTrue(!c.nominal(), "16.0 ms is not the PS2's rate within 2 %");
+            c.periodNs = 16666667;
+            t.IsTrue(c.nominal(), "a 60 Hz display's lock is");
+        });
+
+        tc.Run("the vblanks' period: the mean paced, the game's own on a host too slow for it", [](TestCase &t)
+        {
+            gi::VblankPeriod p;
+            for (int i = 0; i < 200; ++i)
+                p.interval(16666667 + (i % 2 ? 150000 : -150000));
+            t.IsTrue(std::llabs(p.periodNs - 16666667) < 100000, "paced at a 60 Hz display's rate: its mean");
+            p.interval(70000000);
+            p.interval(300000000);
+            t.IsTrue(std::llabs(p.periodNs - 16666667) < 100000, "a stall is not a period");
+            for (int i = 0; i < 3; ++i)
+                p.interval(27000000);
+            t.IsTrue(std::llabs(p.periodNs - 16666667) < 100000, "three slow frames are not a rate yet");
+            for (int i = 0; i < 5; ++i)
+                p.interval(27000000 + (i % 2 ? 2000000 : -2000000));
+            t.IsTrue(std::llabs(p.periodNs - 27000000) < 2500000, "a host too slow: the period its frames come at");
+            for (int i = 0; i < 8; ++i)
+                p.interval(16666667);
+            t.IsTrue(std::llabs(p.periodNs - 16666667) < 100000, "fast again: back at once");
+            p.interval(1000000);
+            t.IsTrue(std::llabs(p.periodNs - 16666667) < 100000, "an unpaced burst is not a period");
+        });
+
+        tc.Run("the display times never go back", [](TestCase &t)
+        {
+            gi::DisplayTime d;
+            t.Equals(d.at(100.0), 100.0, "the first");
+            t.Equals(d.at(100.5), 100.5, "forward");
+            t.Equals(d.at(100.3), 100.5, "one that would go back: what the last showed");
+            t.Equals(d.at(100.6), 100.6, "forward again");
+            t.Equals(d.at(50.0), 50.0, "far back: a new start");
+        });
+
+        tc.Run("a host too slow for 60 (the game at 36): the shown time moves evenly, never back", [](TestCase &t)
+        {
+            // The game's vblanks 27.4 ms apart, a little uneven, as a renderer 22 ms a frame makes them; frame n made
+            // 3 ms after its vblank; a 120 Hz display, each refresh showing the game at one period plus the lag before it.
+            const int64_t refreshNs = 8333333;
+            std::vector<int64_t> vblank{1000000};
+            for (int n = 1; n < 400; ++n)
+                vblank.push_back(vblank.back() + 27400000 + ((n * 7919) % 11 - 5) * 400000);
+            gi::VblankClock clock;
+            gi::VblankPeriod period;
+            gi::DisplayTime displayTime;
+            gi::FrameLag lag;
+            size_t seen = 0;
+            int64_t measured = -1;
+            double lastShown = -1.0;
+            int refreshes = 0, back = 0, repeated = 0, big = 0;
+            for (int64_t latch = vblank[0]; latch < vblank[390]; latch += refreshNs)
+            {
+                while (seen < vblank.size() && vblank[seen] <= latch)
+                {
+                    if (seen > 0)
+                        period.interval(vblank[seen] - vblank[seen - 1]);
+                    clock.tick = seen;
+                    clock.tickNs = vblank[seen];
+                    clock.periodNs = period.periodNs;
+                    clock.times[seen % gi::VblankClock::kTimes] = vblank[seen];
+                    ++seen;
+                }
+                const double tick = displayTime.at(clock.tickAt(latch - clock.periodNs - lag.lagNs));
+                if (tick < 0.0)
+                    continue;
+                const int64_t shownFrame = static_cast<int64_t>(tick);
+                auto made = [&](int64_t n) { return n < static_cast<int64_t>(seen) && vblank[static_cast<size_t>(n)] + 3000000 <= latch; };
+                for (int64_t n = measured + 1; made(n); ++n)
+                    lag.made(vblank[static_cast<size_t>(measured = n)] + 3000000 - clock.timeOf(static_cast<uint64_t>(n)), clock.periodNs);
+                const double shown = made(shownFrame + 1) ? tick : static_cast<double>(shownFrame);
+                if (latch > vblank[60])
+                {
+                    ++refreshes;
+                    const double step = shown - lastShown;
+                    back += step < -1e-9;
+                    repeated += std::fabs(step) < 0.03;
+                    big += step > 0.6; // (an even step: 8.33 / 27.4 = 0.30)
+                }
+                lastShown = shown;
+            }
+            t.IsTrue(refreshes > 1000, "the run");
+            t.Equals(back, 0, "no refresh shows the game earlier than the one before");
+            t.IsTrue(repeated * 50 < refreshes, "under 2 % of the refreshes repeat a picture");
+            t.IsTrue(big * 50 < refreshes, "under 2 % of the steps are twice an even one");
         });
 
         tc.Run("the frames' lag: a slow-falling maximum, at most a quarter frame above the quickest recent", [](TestCase &t)

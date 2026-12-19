@@ -17,6 +17,12 @@ Beside it, vu0_upload.recomp names the recompile it was made for: the SHA-1 of t
 register_functions.cpp, which every recompile of the ELF writes. game.cmake stops the configure when a game
 of UPLOADS has generated code without its upload, or with one made for another recompile (the folder was
 regenerated, or its upload copied from another), and says to run this again.
+
+Both files are listed in the folder's .ps2recomp-manifest (the recompiler's list of what it wrote, its last file:
+recompiler/ps2xRecomp/include/ps2recomp/output_manifest.h) with their sizes, as the recompiler lists its own: the app
+builds key a generated folder by its manifest only while the folder's files are exactly the manifest's
+(platform/mac/make-app.sh data_print, platform/windows/make-windows.ps1 DataLine), and two files written after it
+made every build of BMX XXX read all 27,000 instead.
 """
 import argparse
 import hashlib
@@ -36,6 +42,8 @@ import readable_symbols  # noqa: E402
 UPLOADS = {
     'bmx': [('vu0MicroprogramChain', True)],
 }
+
+MANIFEST = '.ps2recomp-manifest'
 
 TAG_REFE, TAG_CNT, TAG_NEXT, TAG_REF, TAG_REFS, TAG_CALL, TAG_RET, TAG_END = range(8)
 MAX_TAGS = 1 << 16
@@ -92,6 +100,36 @@ def chain_stream(elf, address, tte):
     raise SystemExit('vu0_upload: the chain at 0x%X has no end in %d tags' % (address, MAX_TAGS))
 
 
+def list_in_manifest(folder, names):
+    """FOLDER's manifest with its files NAMES listed at their sizes now, written whole in its place (so it is the
+    folder's newest file, as after a recompile). False when the folder has no manifest, or none this reads: then
+    nothing is written."""
+    path = os.path.join(folder, MANIFEST)
+    try:
+        with open(path, 'rb') as f:
+            lines = f.read().split(b'\n')
+    except OSError:
+        return False
+    at = next((i for i, l in enumerate(lines) if l.startswith(b'files ')), None)
+    if at is None:
+        return False
+    listed = {}
+    for l in lines[at + 1:]:
+        if l:
+            size, _, name = l.partition(b' ')
+            if not size.isdigit() or not name:
+                return False
+            listed[name] = int(size)
+    for name in names:
+        listed[name.encode()] = os.path.getsize(os.path.join(folder, name))
+    # (the recompiler's order: by name, byte order)
+    out = lines[:at] + [b'files %d' % len(listed)] + [b'%d %s' % (listed[n], n) for n in sorted(listed)] + [b'']
+    with open(path + '.new', 'wb') as f:
+        f.write(b'\n'.join(out))
+    os.replace(path + '.new', path)
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--game', required=True, choices=sorted(UPLOADS))
@@ -115,6 +153,7 @@ def main():
         recompile = hashlib.sha1(f.read()).hexdigest()
     with open(os.path.join(folder, 'vu0_upload.recomp'), 'w') as f:
         f.write(recompile + '\n')
+    list_in_manifest(folder, [os.path.basename(args.out), 'vu0_upload.recomp'])
     print('vu0_upload: %s: %d bytes from %s' % (args.game, len(stream), ', '.join(s for s, _ in UPLOADS[args.game])))
 
 

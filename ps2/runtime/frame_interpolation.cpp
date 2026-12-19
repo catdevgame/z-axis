@@ -45,6 +45,20 @@ namespace zx
         {
             return v.empty() ? 0.0 : *std::max_element(v.begin(), v.end());
         }
+
+        // ZX_INTERP_LOG=<file>: a line for every refresh that interpolates: the latch (ms since the first), its
+        // display time (vblank ticks), the shown frame's tick, the next one's (0: none waiting), where between
+        // them the picture is (0: the shown frame as it is) and why no picture between was made ("between" when
+        // one was). tools/checks/interp_steps.py reads it: how evenly the game's time moves on the display.
+        std::FILE *refreshLog()
+        {
+            static std::FILE *const file = []() -> std::FILE *
+            {
+                const char *path = std::getenv("ZX_INTERP_LOG");
+                return path && path[0] ? std::fopen(path, "w") : nullptr;
+            }();
+            return file;
+        }
     }
 
     bool FrameInterpolation::active(PS2Machine &runtime)
@@ -81,9 +95,10 @@ namespace zx
     {
         const gi::VblankClock clock = gi::vblankClock();
         const int64_t refresh = host_pacing::g_periodNs.load(std::memory_order_relaxed);
-        // Phase-locked: a whole number of refreshes per vblank (within 1 %) and the lock steady.
+        // Phase-locked: a whole number of refreshes per vblank (within 1 %), the lock steady and the guest at the
+        // PS2's rate (on a host too slow for it the vblanks come when the frames are made, in no phase).
         bool locked = false;
-        if (refresh > 0 && host_pacing::enabled() &&
+        if (refresh > 0 && host_pacing::enabled() && (clock.nominal() || gi::oldDisplayClock()) &&
             host_pacing::g_steady.load(std::memory_order_relaxed) >= host_pacing::kSteadyLatches)
         {
             const double ratio = static_cast<double>(clock.periodNs) / static_cast<double>(refresh);
@@ -91,7 +106,10 @@ namespace zx
         }
         const int64_t afterLatch = std::chrono::duration_cast<std::chrono::nanoseconds>(host_pacing::kAfterLatch).count();
         const int64_t delay = locked ? clock.periodNs - afterLatch : clock.periodNs + m_lag.lagNs;
-        return clock.tickAt(nanoseconds(latch) - delay);
+        if (gi::oldDisplayClock())
+            return static_cast<double>(clock.tick) +
+                   static_cast<double>(nanoseconds(latch) - delay - clock.tickNs) / static_cast<double>(clock.periodNs);
+        return m_displayTime.at(clock.tickAt(nanoseconds(latch) - delay));
     }
 
     void FrameInterpolation::between(PS2Machine &runtime, double displayTick, Clock::time_point latch,
@@ -107,8 +125,22 @@ namespace zx
         measureLag(taken);
         const GS::TakenFrame shown = gs.shownPresentationFrame();
         GS::TakenFrame next;
+        auto logRefresh = [&](uint64_t nextTick, float t, const char *what)
+        {
+            std::FILE *log = refreshLog();
+            if (!log)
+                return;
+            static const int64_t first = nanoseconds(latch);
+            std::fprintf(log, "%.3f %.4f %llu %llu %.4f %s\n", static_cast<double>(nanoseconds(latch) - first) * 1e-6,
+                         displayTick, static_cast<unsigned long long>(shown.vsync),
+                         static_cast<unsigned long long>(nextTick), static_cast<double>(t), what);
+        };
+        uint64_t nextTick = 0;
         auto skip = [&](gi::Skip why)
-        { ++m_skips[static_cast<size_t>(why)]; };
+        {
+            ++m_skips[static_cast<size_t>(why)];
+            logRefresh(nextTick, 0.0f, gi::skipName(why));
+        };
         if (shown.frame == 0u)
         {
             skip(gi::Skip::NoPair);
@@ -120,6 +152,7 @@ namespace zx
             skip(displayTick > static_cast<double>(shown.vsync) + gi::kSnap ? gi::Skip::NotReady : gi::Skip::Exact);
             return;
         }
+        nextTick = next.vsync;
         measureLag(next);
         if (GS::TakenFrame newest; next.waiting != 0u && gs.peekNewestPresentationFrame(newest))
             measureLag(newest);
@@ -133,17 +166,23 @@ namespace zx
         const gi::Skip why = gs.presentBetween(shown.frame, next.frame, t, between);
         if (why != gi::Skip::kCount)
         {
-            skip(why);
+            ++m_skips[static_cast<size_t>(why)];
+            // (the renderer gives the pair's last picture again when it has one and cannot make the next: the
+            // frame as it is would be a step back from it)
+            if (between.texture)
+                picture = between;
+            logRefresh(nextTick, between.texture ? m_lastT : 0.0f, between.texture ? "again" : gi::skipName(why));
             return;
         }
+        m_lastT = t;
         picture = between;
         ++m_between;
+        logRefresh(nextTick, t, "between");
         if (next.frame != m_firstSeenFrame)
         {
             m_firstSeenFrame = next.frame;
             m_pendingMadeNs = next.madeNs;
         }
-        (void)latch;
     }
 
     void FrameInterpolation::measureLag(const GS::TakenFrame &frame)
@@ -153,7 +192,9 @@ namespace zx
         // The renderer's lag: the frame made after its vblank's host time.
         m_lastMeasuredFrame = frame.frame;
         const gi::VblankClock clock = gi::vblankClock();
-        const int64_t vblankNs = clock.tickNs - static_cast<int64_t>(clock.tick - frame.vsync) * clock.periodNs;
+        const int64_t vblankNs = gi::oldDisplayClock()
+                                     ? clock.tickNs - static_cast<int64_t>(clock.tick - frame.vsync) * clock.periodNs
+                                     : clock.timeOf(frame.vsync);
         const int64_t lag = frame.madeNs - vblankNs;
         m_lag.made(lag, clock.periodNs);
         if (m_frameLagMs.size() < 200000u)

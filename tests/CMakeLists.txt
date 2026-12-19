@@ -43,6 +43,7 @@ add_library(zx_test_lib STATIC
     src/app_support_tests.cpp
     src/collection_tests.cpp
     src/updater_tests.cpp
+    src/keep_files_tests.cpp
     src/recomplauncher_tests.cpp
     src/front_end_tests.cpp
     src/game_setup_tests.cpp
@@ -50,6 +51,7 @@ add_library(zx_test_lib STATIC
     src/controls_defaults_tests.cpp
     src/zge_settings_page_tests.cpp
     src/host_pacing_tests.cpp
+    src/acquire_poll_tests.cpp
     src/host_window_tests.cpp
     # The games' volume rows (a change read as made until the game's frame has passed it).
     ${CMAKE_SOURCE_DIR}/engine/overrides/zge_volumes.cpp
@@ -84,6 +86,7 @@ add_library(zx_test_lib STATIC
     src/texture_replace_tests.cpp
     src/texture_pack_tests.cpp
     src/texture_dds_tests.cpp
+    src/gs_gpu_formats_tests.cpp
     src/gs_texture_audit_tests.cpp
     src/pss_movie_tests.cpp
     src/spu_voice_tests.cpp

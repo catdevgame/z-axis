@@ -58,6 +58,12 @@ public:
     // pause menu from the app menu).
     static void pressButton(int button, int reads);
 
+    // Whether play runs in a level now (no menu, no other screen up), from
+    // the game's RAM on its own thread: what Android's Back does in the game
+    // (ps2_host_input::backPadButton). A game says it as it boots and takes
+    // it back as it ends (null: Back is the games' menu way, Triangle).
+    static void setPlayRuns(bool (*playRuns)(const uint8_t *rdram));
+
     // What the player last used, for on-screen button prompts: keyboard and
     // mouse, or the gamepad (by its face-button labels). A key, mouse
     // button or clear mouse motion picks the keyboard; a gamepad button or

@@ -647,6 +647,19 @@ namespace bmx_xxx::exit_menu
         st.pauseHandler(rdram, ctx, runtime);
     }
 
+    bool patchPauseBack(std::string &text)
+    {
+        zx::zaxis::Span menu = zx::zaxis::findObject(text, "UI_overlay/FramePause/Menu");
+        if (!menu.found())
+            return false;
+        const std::string p(static_cast<size_t>(zx::zaxis::indentAt(text, menu.begin) + 1), '\t');
+        const std::string t = p + "\t";
+        const std::string handler = t + "SET Root.MsgType {0}\r\n" + t + "CALL bmxuiHandler\r\n" + t + "}\r\n";
+        const std::string select = p + "OnItemSelect\t{\r\n" + handler;
+        return zx::zaxis::replaceIn(text, menu, select,
+                                    select + p + "OnCancel\t{\r\n" + t + "SET SelectedIndex {0}\r\n" + handler);
+    }
+
     // The main menu's select and change scripts: the new line first.
     bool patchMainMenu(std::string &text)
     {

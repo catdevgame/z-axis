@@ -267,7 +267,7 @@ def zal_entries(data):
 def decode_bmp(data, opaque=False):
     """A 4- or 8-bit Windows BMP: (width, height, rows of (r, g, b, a)), top row
     first. DM2's palettes leave alpha 0 (opaque=True reads them as 255)."""
-    if data[:2] != b"BM":
+    if len(data) < 54 or data[:2] != b"BM":
         raise ValueError("not a BMP")
     pixels, head = struct.unpack_from("<I", data, 10)[0], struct.unpack_from("<I", data, 14)[0]
     w, h = struct.unpack_from("<ii", data, 18)
@@ -275,13 +275,24 @@ def decode_bmp(data, opaque=False):
     if bpp not in (4, 8):
         raise ValueError("%d-bit BMP" % bpp)
     colours = struct.unpack_from("<I", data, 46)[0] or 1 << bpp
+    if 14 + head + 4 * colours > len(data):
+        raise ValueError("a BMP's palette past its end")
     pal = [(data[14 + head + 4 * i + 2], data[14 + head + 4 * i + 1], data[14 + head + 4 * i],
             255 if opaque else data[14 + head + 4 * i + 3]) for i in range(colours)]
+    # A pixel past the palette the header counts (AI's lanterA01 in MOVIE: 246 colours and a column of 246s;
+    # TELEPOLEA02 in MUSEUM): the file has no colour for it. The games read what their memory holds after the
+    # palette (readBmpImage takes room for the counted colours only); here it is the zero entry of a palette of
+    # all 1 << bpp colours, as the engine's own reader has it (engine/zge/native/texture_library.cpp readBmp).
+    pal += [(0, 0, 0, 255 if opaque else 0)] * ((1 << bpp) - len(pal))
+    if w < 0:
+        raise ValueError("a BMP %d wide" % w)
     stride = (w * bpp + 31) // 32 * 4
     rows = []
     for y in range(abs(h)):
         at = pixels + (abs(h) - 1 - y if h > 0 else y) * stride
         row = data[at:at + stride]
+        if len(row) < (w * bpp + 7) // 8:
+            raise ValueError("a BMP's pixels past its end")
         if bpp == 8:
             rows.append([pal[row[x]] for x in range(w)])
         else:

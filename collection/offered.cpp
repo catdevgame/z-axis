@@ -1,8 +1,10 @@
 // What the app offers for this player's setup (collection/offered.h).
 #include "collection/offered.h"
+#include "collection/recomplauncher.h"
 #include "runtime/panel_snapshot.h"
 
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
 #include <map>
@@ -110,7 +112,7 @@ namespace zx::app
             return upper(root.filename().string()) == "ASSETS" ? root : fs::path();
         }
 
-        void setPlatform(Installed &installed)
+        void setPlatform(Installed &installed, const GetEnv &getEnv)
         {
 #if defined(__ANDROID__)
             installed.set(Need::SecondWindow, false);
@@ -125,14 +127,29 @@ namespace zx::app
             installed.set(Need::Borderless);
 #endif
 #endif
+#if defined(_WIN32)
+            const bool ownFolder = true;
+#elif defined(__ANDROID__)
+            const bool ownFolder = false;
+#else
+            // (developers: ZX_KEEP_FILES_ROW=1 offers the row on another computer, to try the move there)
+            const char *row = getEnv ? getEnv("ZX_KEEP_FILES_ROW") : nullptr;
+            const bool ownFolder = row && row[0] == '1';
+#endif
+            installed.set(Need::KeepFilesChoice, ownFolder && !startedByRecompLauncher(getEnv));
             installed.set(Need::BottomScreen, panel::bottomScreenUp());
         }
     }
 
     Installed platformInstalled()
     {
+        return platformInstalled([](const char *name) -> const char * { return std::getenv(name); });
+    }
+
+    Installed platformInstalled(const GetEnv &getEnv)
+    {
         Installed installed;
-        setPlatform(installed);
+        setPlatform(installed, getEnv);
         return installed;
     }
 

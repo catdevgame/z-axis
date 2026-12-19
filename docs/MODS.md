@@ -4,7 +4,8 @@ A mod adds to one or more of the games or changes their files. With no mod, ever
 Mods go in the collection's **Mods** folder, in its support folder:
 
 - macOS: `~/Library/Application Support/Z-Axis Collection/Mods`
-- Windows: `%APPDATA%\Z-Axis Collection\Mods`
+- Windows: `%APPDATA%\Z-Axis Collection\Mods` (with Keep Files set to Beside the App, README "Where your files are
+  kept": `Z-Axis Collection Data\Mods` next to the program)
 - Android: `Android/data/io.github.catdevgame.zaxiscollection/files/support/Mods` on the device's storage
 
 A mod is a folder there, or a `.zip`. A zip is read as it is: the app never unpacks it, so keep a mod as either the

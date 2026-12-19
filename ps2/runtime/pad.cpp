@@ -213,6 +213,9 @@ namespace
         bool holdUntilReleased = false;
         int pressedButton = -1; // pressButton (under mutex)
         int pressedReads = 0;
+        hi::BackPresses back; // Android's Back (under mutex): pollHost adds, the port-0 read presses
+        int backShown = -1;   // the button of the press being read, for the log's line (game thread)
+        std::atomic<bool (*)(const uint8_t *)> playRuns{nullptr}; // setPlayRuns
 
         // Prompts: the device last used (InputDevice, -1 before the first
         // poll) and the gamepad buttons held at the previous poll.
@@ -789,7 +792,7 @@ namespace
     }
 
     // Port-0 read: host input since the previous read, mapped to a pad report.
-    hi::PadReport sampleHost(const std::atomic<uint64_t> *vsyncTick)
+    hi::PadReport sampleHost(const std::atomic<uint64_t> *vsyncTick, const uint8_t *rdram)
     {
         HostInputHub &h = hub();
         std::lock_guard<std::mutex> lock(h.mutex);
@@ -863,6 +866,7 @@ namespace
             h.wheelStickReads = 0;
             h.menuPulses.clear();
             h.menuPulseReads = 0;
+            h.back.clear();
             h.wantCapture.store(raw.focused && !h.scripted, std::memory_order_release);
             hi::PadReport pad;
             pad.buttons = raw.gamepad.buttons;
@@ -924,6 +928,21 @@ namespace
             out.buttons = static_cast<uint16_t>(out.buttons | (1u << h.pressedButton));
             out.pressure[static_cast<size_t>(h.pressedButton)] = 0xFFu;
         }
+        const auto playRuns = [&h, rdram]()
+        {
+            bool (*const runs)(const uint8_t *) = h.playRuns.load();
+            return runs && rdram && runs(rdram);
+        };
+        if (const int button = h.back.read(playRuns); button >= 0)
+        {
+            out.buttons = static_cast<uint16_t>(out.buttons | (1u << button));
+            out.pressure[static_cast<size_t>(button)] = 0xFFu;
+            if (button != h.backShown)
+                std::fprintf(stderr, "[input] Back: %s\n", hi::padButtonName(button));
+            h.backShown = button;
+        }
+        else
+            h.backShown = -1;
         h.lastReport = out;
         return out;
     }
@@ -1463,6 +1482,18 @@ void PSPadBackend::pollHost()
     // ps2_host::pumpEvents ran for this frame.
     const ps2_host::InputFrame &frame = ps2_host::input();
     const hi::HostCodeSet held = frame.held;
+    hi::HostCodeSet pressedKeys = frame.pressed;
+    // Android's Back: Escape to a rebinding and to photo mode, a press of the
+    // pad to the game (hi::BackPresses), and no key to the prompts.
+    if (frame.back)
+    {
+        pressedKeys.reset(256); // (Escape, host_sdl.cpp)
+        if (h.captureTarget.load() < 0 && !h.freeInput.load())
+        {
+            std::lock_guard<std::mutex> lock(h.mutex);
+            h.back.add();
+        }
+    }
     const bool focused = frame.focused;
     float dx = frame.mouseDx;
     float dy = frame.mouseDy;
@@ -1541,9 +1572,9 @@ void PSPadBackend::pollHost()
     hi::GamepadState gamepad = port0.gamepadSlot >= 0 ? states[static_cast<size_t>(port0.gamepadSlot)] : hi::GamepadState{};
     hi::GamepadState gamepad2 = port1.gamepadSlot >= 0 ? states[static_cast<size_t>(port1.gamepadSlot)] : hi::GamepadState{};
 
-    updateActiveDevice(h, (held & ~h.prevHeld) | frame.pressed, dx, dy, h.pads, states);
+    updateActiveDevice(h, (held & ~h.prevHeld) | pressedKeys, dx, dy, h.pads, states);
     {
-        const hi::HostCodeSet down = (held & ~h.prevHeld) | frame.pressed;
+        const hi::HostCodeSet down = (held & ~h.prevHeld) | pressedKeys;
         if (down.any())
         {
             const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1586,7 +1617,7 @@ void PSPadBackend::pollHost()
     // Rebinding: the input of the frame goes to the capture, not the game;
     // afterwards everything held stays away from the game until released.
     hi::HostCodeSet forwardHeld = held;
-    hi::HostCodeSet forwardPressed = frame.pressed;
+    hi::HostCodeSet forwardPressed = h.freeInput.load() ? frame.pressed : pressedKeys;
     const int target = h.captureTarget.load();
     if (target >= 0)
     {
@@ -1707,7 +1738,7 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     // is empty (portConnected; the pad stubs report no pad and do not read
     // it), or mirrors the last port-0 report with ZX_PAD_PORT1=mirror
     // (hi::routePort).
-    const hi::PadReport report = hostInputOff() ? hi::PadReport{} : port == 0 ? sampleHost(m_vsyncTick) : [port]()
+    const hi::PadReport report = hostInputOff() ? hi::PadReport{} : port == 0 ? sampleHost(m_vsyncTick, m_rdram) : [port]()
     {
         HostInputHub &h = hub();
         std::lock_guard<std::mutex> lock(h.mutex);
@@ -2070,6 +2101,14 @@ PSPadBackend::FreeInput PSPadBackend::takeFreeInput()
         get(out.sticks.data(), 16);
     }
     return out;
+}
+
+void PSPadBackend::setPlayRuns(bool (*playRuns)(const uint8_t *rdram))
+{
+    HostInputHub &h = hub();
+    std::lock_guard<std::mutex> lock(h.mutex);
+    h.playRuns.store(playRuns);
+    h.back.clear();
 }
 
 void PSPadBackend::setMenuMouse(bool menus)

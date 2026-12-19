@@ -396,6 +396,10 @@ namespace dave_mirra::settings_menu
                 if (zx::zaxis::scriptName(entry) == "InGameUI")
                 {
                     std::string text(entry.data.begin(), entry.data.end());
+#if defined(__ANDROID__)
+                    if (!exit_menu::patchPauseBack(text))
+                        std::cerr << "[dave-mirra] InGameUI is not the expected script: Back stays in the pause menu" << std::endl;
+#endif
                     if (patchInGame(text))
                     {
                         entry.data.assign(text.begin(), text.end());

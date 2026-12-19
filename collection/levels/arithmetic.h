@@ -5,8 +5,8 @@
 // floats is compensated (CPython's sum(), Neumaier's algorithm, since
 // Python 3.12) and a distance is CPython's math.dist (a scaled sum of
 // squares with a correction, within one unit in the last place). Every other
-// operation is IEEE double arithmetic in the same order, built without FMA
-// contraction (ps2/CMakeLists.txt).
+// operation is IEEE double arithmetic in the same order, without FMA
+// contraction (rounding.h, and the flag in ps2/CMakeLists.txt).
 
 #include "collection/levels/geometry.h"
 

@@ -264,6 +264,9 @@ namespace aggressive_inline::photo
             std::cout << "[photo] on" << (photo().fromKey ? " (key)" : " (pause menu)") << ": eye " << camera.position.x
                       << " " << camera.position.y << " " << camera.position.z << ", yaw " << camera.yaw << ", pitch "
                       << camera.pitch << ", fov " << camera.fov << std::endl;
+            // (where the player stands: tools/checks/level_sheets.py's check of a level's start)
+            const ph::Vec3 at = readVec(rdram, kPlayerOnePosition);
+            std::cout << "[photo] player one at " << at.x << " " << at.y << " " << at.z << std::endl;
         }
 
         void finish(uint8_t *rdram)

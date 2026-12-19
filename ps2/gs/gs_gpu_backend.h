@@ -117,6 +117,8 @@ public:
         uint64_t supersededDownloads = 0; // deferred write-backs a later one of the same target made unneeded
         uint64_t replacedPrimitives = 0; // drawn with a replacement picture (runtime/texture_replace.h)
         uint64_t replacementBytes = 0;   // replacement pictures uploaded
+        uint64_t replacementDecoded = 0; // of them, pictures decoded to RGBA8 (a block format the device does not sample)
+        uint64_t replacementDecodeNanoseconds = 0; // the time decoding them
         uint64_t packLookups = 0;        // texture pack lookups (a decode, palette or pack set changed)
         uint64_t packHashes = 0;         // texture pack names hashed
         uint64_t packNanoseconds = 0;    // time naming and looking up (texture_pack)

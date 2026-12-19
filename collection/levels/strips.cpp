@@ -1,5 +1,7 @@
 // Triangle strips for the converter's parts (ai_level_convert.py stripify,
 // pack_strips, face_normal).
+#include "collection/levels/rounding.h"
+
 #include "converter.h"
 
 #include "collection/levels/arithmetic.h"

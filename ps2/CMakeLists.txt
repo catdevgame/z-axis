@@ -512,6 +512,8 @@ add_library(zx_runtime STATIC
     ${ZX_ROOT}/collection/disc_check.cpp
     # The app's own update (Settings > Check for Updates; platform.h updatePlatform).
     ${ZX_ROOT}/collection/updater.cpp
+    # Keep Files (the Games page): the player's files moved between the user's folder and one beside the app.
+    ${ZX_ROOT}/collection/keep_files.cpp
     ${ZX_ROOT}/collection/game_setup.cpp
     # The search for every game's discs in a folder (the first run's Find Discs).
     ${ZX_ROOT}/collection/disc_finder.cpp
@@ -521,6 +523,8 @@ add_library(zx_runtime STATIC
     ${ZX_ROOT}/collection/save_profiles.cpp
     ${ZX_ROOT}/collection/practice.cpp
     ${ZX_ROOT}/collection/card_import.cpp
+    # The Everything Unlocked profile's saves (its bytes: collection/unlocked_saves_data.h).
+    ${ZX_ROOT}/collection/unlocked_saves.cpp
     ${ZX_ROOT}/collection/game_code.cpp
     # The front end: the games' menu sound, pictures and movies from their
     # discs, and the Thor's bottom screen in the menu.
@@ -802,7 +806,8 @@ set_property(SOURCE vu1/vu1_aot_generator.cpp APPEND PROPERTY COMPILE_DEFINITION
 # Estate's level picture and icon (build time): the same bytes on every host.
 set_source_files_properties(runtime/zaxis_estate_icon.cpp PROPERTIES COMPILE_OPTIONS "${ZX_FP_NO_CONTRACT}")
 # The map converter computes as the tooling's Python reference does (each
-# product and sum rounded on its own): the same files on every host.
+# product and sum rounded on its own): the same files on every host. (Its
+# sources ask clang for it themselves too: collection/levels/rounding.h.)
 file(GLOB ZX_LEVELS_SOURCES CONFIGURE_DEPENDS "${ZX_ROOT}/collection/levels/*.cpp")
 set_source_files_properties(${ZX_LEVELS_SOURCES} PROPERTIES COMPILE_OPTIONS "${ZX_FP_NO_CONTRACT}")
 # The extras' converters too (collection/extras): the bytes the tooling's Python tools write, on every host.
@@ -1183,12 +1188,36 @@ else()
     set(_zx_app_version "${ZX_VERSION}")
 endif()
 set(ZX_APP_ICON "" CACHE FILEPATH "Windows: .ico for the app's executable and window")
+# How the app was built, as one string in the binary beside its version, "zx-app-build config=Release lto=off
+# debug-ui=on game-modules=shared dev-checks=off games=<12 hex>" (collection/app.cpp: the log's start says it): the
+# build's configuration, the options that shape the program as this configure has them (lto: asked for and the
+# toolchain's to give, as cmake/ReleaseMode.cmake applies it), and the games' list (ZX_APP_GAMES, by the first 12
+# hex digits of its SHA-256: Dave Mirra 2's save folders were one in some releases and three in others). The release check reads it
+# from an APK's runner and holds it to platform/android/release-build.cmake (tools/checks/release_check.py
+# build_method), so the method of a release is a file's, not a builder's memory.
+function(_zx_on_off _out _value)
+    if(${_value})
+        set(${_out} on PARENT_SCOPE)
+    else()
+        set(${_out} off PARENT_SCOPE)
+    endif()
+endfunction()
+if(ZX_ENABLE_LTO AND IPO_SUPPORTED)
+    set(_zx_build_lto on)
+else()
+    set(_zx_build_lto off)
+endif()
+_zx_on_off(_zx_build_debug_ui "${ZX_ENABLE_DEBUG_UI}")
+_zx_on_off(_zx_build_dev_checks "${ZX_DEV_CHECKS}")
 
 # Several games in one app (a collection named ZX_APP_NAME): one entry per
 # game, "id|name|title|ELF|ELF SHA-256|PCSX2 save folder" (empty fields
 # allowed). The app then picks the game (--game <id> or a picker) and keeps
 # each game's files in <support>/games/<id> (collection/app.cpp).
 set(ZX_APP_GAMES "" CACHE STRING "Semicolon list of the games of a collection app (id|name|title|elf|sha256|savedir)")
+string(SHA256 _zx_build_games "${ZX_APP_GAMES}")
+string(SUBSTRING "${_zx_build_games}" 0 12 _zx_build_games)
+set(_zx_app_build "config=$<CONFIG> lto=${_zx_build_lto} debug-ui=${_zx_build_debug_ui} game-modules=${ZX_GAME_MODULES} dev-checks=${_zx_build_dev_checks} games=${_zx_build_games}")
 
 if(ZX_APP_NAME)
     if(NOT ZX_APP_ELF AND NOT ZX_APP_GAMES)
@@ -1295,6 +1324,7 @@ END
         ZX_APP_ELF_SHA256="${ZX_APP_ELF_SHA256}"
         ZX_APP_SAVE_DIR="${ZX_APP_SAVE_DIR}"
         ZX_APP_VERSION="${_zx_app_version}"
+        ZX_APP_BUILD="${_zx_app_build}"
     )
     if(ZX_APP_GAMES)
         target_compile_definitions(zx-runner PRIVATE ZX_APP_GAMES_HEADER="${_zx_games_h}")

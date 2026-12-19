@@ -126,6 +126,10 @@ buttons. Android has none of the window keys: the app is always full screen. Whe
 Settings > Controls > Gamepad Test (with the Developer Menu on) shows the debug panel at its PAD tab, what the game
 reads from each pad; the same row, F1 or the window's close button hides it.
 
+Android's Back (the key or the gesture) is Escape in the collection's menu, and leaves the app to the background at its
+top. In a game it opens the pause menu, and in the game's menus it goes back (Triangle), whatever Escape is bound to; it
+never leaves a game (platform/android/README.md "The Back key").
+
 The bottom screen on one screen: in a level, M (L3+R2 on a gamepad; the bottom_screen shortcut) shows a
 dual-screen handheld's bottom screen, the level's map with the goals and the tricks, in the window's bottom right
 corner over the game, and hides it again. A click, a drag or the wheel over it (a finger on a touch screen) works it

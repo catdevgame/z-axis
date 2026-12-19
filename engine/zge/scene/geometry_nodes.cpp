@@ -24,6 +24,7 @@
 #include "zge/math/quaternion.h"
 #include "zge/math/types.h"
 #include "zge/memory/pool.h"
+#include "zge/native/host.h"
 #include "zge/render/part.h"
 #include "zge/platform/platform.h"
 #include "zge/scene/camera.h"
@@ -293,6 +294,12 @@ namespace zge
         ee::Local<GeometryInstanceLocals> locals;
         InstanceChunk &chunk = locals->chunk;
         readChunkData(reader, &locals->chunk);
+        // A level made from another game's may have mirrored instances, which
+        // ZGE3's and ZGE4's loaders know and none of DM2's own files has: the
+        // matrix's first column negated here too (the host's addition).
+        const bool mirrored = native::hostExtrasOn() && (chunk.flags & kInstanceMirrored) != 0;
+        if (mirrored)
+            chunk.flags &= ~kInstanceMirrored; // (another bit of the state word)
         chunk.flags = instanceStateFlags(chunk.flags);
         const ee::Ptr<GeoObject> object = findGeometryById(chunk.geometryId);
         uint32_t address = 0;
@@ -308,6 +315,9 @@ namespace zge
         locals->rotation = Quaternion{chunk.rotation[0], chunk.rotation[1], chunk.rotation[2], chunk.rotation[3]};
         quaternionToMatrix(&locals->matrix, &locals->rotation);
         Matrix &matrix = locals->matrix;
+        if (mirrored)
+            for (int row = 0; row < 3; ++row)
+                matrix.m[row][0] = -matrix.m[row][0];
         matrix.m[3][0] = chunk.position[0];
         matrix.m[3][1] = chunk.position[1];
         matrix.m[3][2] = chunk.position[2];

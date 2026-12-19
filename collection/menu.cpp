@@ -812,8 +812,21 @@ namespace zx::collection
             rows.push_back(std::move(none));
             return rows;
         }
+        std::string group;
         for (const MapChoice &map : maps)
         {
+            if (map.group != group)
+            {
+                // A group's Heading over its maps.
+                group = map.group;
+                if (!group.empty())
+                {
+                    SettingsRow title;
+                    title.kind = SettingsRow::Heading;
+                    title.label = group;
+                    rows.push_back(std::move(title));
+                }
+            }
             SettingsRow row;
             row.label = map.name;
             row.picture = map.preview;
@@ -822,9 +835,12 @@ namespace zx::collection
                 row.kind = SettingsRow::Action;
                 row.verb = "Start";
                 // (one line: the help is drawn centred, as wide as the page)
-                // The same line whichever game starts it (converting is the
-                // notice's: "Converting ...").
-                row.help = "From " + map.builtFor + (map.author.empty() ? "." : ", by " + map.author + ".");
+                // A map: the same line whichever game starts it (converting
+                // is the notice's: "Converting ..."). A stock level: whether
+                // it is the game's own or made for this player at the start.
+                row.help = map.stock ? (map.converted ? map.builtFor + "'s level, converted when it starts."
+                                                      : map.builtFor + "'s level, as on its disc.")
+                                     : "From " + map.builtFor + (map.author.empty() ? "." : ", by " + map.author + ".");
                 row.summary = []() { return std::string("Start"); };
                 row.activate = [game = map.game, index = map.map]()
                 {
@@ -1480,7 +1496,21 @@ namespace zx::collection
         m_lastGame = game;
         m_map = map;
         m_playback = -1;
-        m_page = MenuPage::Tiles;
+        if (map >= 0 && m_freeplay)
+        {
+            // A map's boot: the map page, on the row it was started from,
+            // is what the menu shows when the game is left (a boot with no
+            // page before it, a developer's --map: that player's page).
+            if (m_page != MenuPage::FreeplayMap || m_freeplayGame != game)
+            {
+                m_freeplayGame = game;
+                m_pageRow = 0;
+                m_pageFirst = 0;
+            }
+            m_page = MenuPage::FreeplayMap;
+        }
+        else
+            m_page = MenuPage::Tiles;
         m_selection = map >= 0 && m_freeplay ? freeplayItem() : game;
         ++m_boots;
         return true;

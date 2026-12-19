@@ -16,7 +16,8 @@ namespace ps2_host
     // A GPU device for shaders in these formats, as SDL_CreateGPUDevice makes
     // one. clipDistance comes back false where SDL makes none unless told to
     // do without clip distances (a Vulkan GPU without shaderClipDistance:
-    // ARM's Mali): that device runs no shader that writes one.
+    // ARM's Mali): that device runs no shader that writes one. ZX_GPU_BARE=1
+    // (gs/gs_gpu_formats.h) makes any Vulkan GPU's device that way.
     SDL_GPUDevice *createGpuDevice(SDL_GPUShaderFormat formats, bool debug, bool &clipDistance);
     // Whether gpuDevice() takes shaders that write a clip distance.
     bool gpuClipDistance();
@@ -40,6 +41,15 @@ namespace ps2_host
         std::function<void(SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *pass)> render;
     };
     void setOverlay(Overlay overlay);
+    // The window loop's waits on the display (the swapchain's next picture, a present's submit): begin and end
+    // run on the waiting thread around each one, and must only note the time. Windows: the platform's display
+    // watch, which frees a wait that does not end (platform_windows.cpp). Set before the first frame.
+    struct DisplayWaitHooks
+    {
+        void (*begin)() = nullptr;
+        void (*end)() = nullptr;
+    };
+    void setDisplayWaitHooks(DisplayWaitHooks hooks);
     // Where the last presented picture is in the window, as fractions of
     // the window's width and height (empty before the first): for drawing
     // over the picture itself. The window thread.

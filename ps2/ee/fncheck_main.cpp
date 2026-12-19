@@ -3127,6 +3127,23 @@ namespace
     {
         return pc >= fn.address + 8u && pc - fn.address < fncheck::kMaxFunctionSpan && (pc & 3u) == 0u;
     }
+    // Whether a replayed call is back at its caller: at its return address
+    // with the caller's sp, as the recorder ends a call (fncheck.cpp
+    // runSession's atReturn), not at the return address alone. A recorded
+    // call can itself be an inner call of a recursion: once a checkpoint has
+    // interrupted the outer call the game goes on in entry blocks, whose jal
+    // of the function is dispatched, and the recorder takes it (BMX XXX's
+    // splitColourBox, entered with ra at its own return point after the
+    // second half's call). Its own inner calls then come back to that very
+    // address, sp still in its frames, and its rest runs from there: ended
+    // at the first of them, the original did not give its recording back (v0
+    // the inner call's box, 41 of the 441 calls of bmx-v1's r4 folders:
+    // bmxreplay1).
+    bool backAtCaller(const R5900Context &ctx, const Record &r)
+    {
+        return ctx.pc == static_cast<uint32_t>(ee::gpr64(&r.entry, ee::reg::ra)) &&
+               static_cast<uint32_t>(ee::gpr64(&ctx, ee::reg::sp)) == static_cast<uint32_t>(ee::gpr64(&r.entry, ee::reg::sp));
+    }
 
     std::set<uint32_t> pagesOf(const Record &r)
     {
@@ -3715,7 +3732,7 @@ namespace
                 {
                     fncheck::t_tracer = &g_perturbTracer;
                     fn.traced(ram, &ctx, &runtime);
-                    for (uint32_t resumes = 0; ctx.pc != ra && resumes < kMaxResumes; ++resumes)
+                    for (uint32_t resumes = 0; !backAtCaller(ctx, r) && resumes < kMaxResumes; ++resumes)
                     {
                         if (g_script.nextIsTailCallTo(ctx.pc))
                         {
@@ -3724,7 +3741,7 @@ namespace
                             if (recordedReturn == ra)
                                 ctx.pc = ra;
                         }
-                        if (ctx.pc == ra || !mayBeSelfCallReturn(fn, ctx.pc))
+                        if (backAtCaller(ctx, r) || !mayBeSelfCallReturn(fn, ctx.pc))
                             break;
                         fn.traced(ram, &ctx, &runtime);
                     }
@@ -3771,7 +3788,7 @@ namespace
             {
                 fn.traced(ram, &ctx, &runtime);
                 fncheck::t_tracer = nullptr;
-                for (uint32_t resumes = 0; ctx.pc != ra && resumes < kMaxResumes; ++resumes)
+                for (uint32_t resumes = 0; !backAtCaller(ctx, r) && resumes < kMaxResumes; ++resumes)
                 {
                     // It left by a jump: the recording's tail call answers it, and
                     // returns to the jump's ra: the function's own return address,
@@ -3792,14 +3809,14 @@ namespace
                     // outer call goes on there, as the recorder went on.
                     // --safepoints: interrupted, the scheduler dispatches the pc
                     // it left at (8), through the table (SliceEmu).
-                    const bool resume = g_sp.interrupted && !g_sp.resumed && ctx.pc != ra;
+                    const bool resume = g_sp.interrupted && !g_sp.resumed && !backAtCaller(ctx, r);
                     if (resume)
                     {
                         g_sp.resumed = true;
                         g_checker.add(EeScheduler::kGuestDispatchCycles);
                         g_sliceEmu.resume(ctx.pc);
                     }
-                    if (ctx.pc == ra || (!resume && !mayBeSelfCallReturn(fn, ctx.pc)))
+                    if (backAtCaller(ctx, r) || (!resume && !mayBeSelfCallReturn(fn, ctx.pc)))
                         break;
                     if (!resume)
                         g_sliceEmu.selfReturn(ctx.pc);
@@ -4158,6 +4175,7 @@ namespace
         bool semantic = false; // --semantic: live VU0 fails the call; no time, marks or interruption
         bool safepoints = false; // --safepoints [points [calls]]
         bool selfTestStops = false; // --self-test-stops: stop records judged (selfTestStops)
+        bool selfTestRecursion = false; // --self-test-recursion: an inner call's record replayed (selfTestRecursion)
         std::string generate; // --generate fn n
         uint64_t generated = 0;
     };
@@ -5340,6 +5358,173 @@ namespace
         return wrong ? 1 : 0;
     }
 
+    // ---- --self-test-recursion: a recorded inner call of a recursion ---------
+    //
+    // A function made for the test (it is no game's): it adds 1 to the word at
+    // 0x5000, and for a depth above 0 calls itself twice with the depth less
+    // one, then returns its depth. Its traced original is written as generated
+    // code is: a call of the function itself is a jump to its start with ra at
+    // the return point, and every return leaves the C++ function with pc at ra,
+    // an inner call's at one of the two return points (the switch at the top).
+    // The record is the recorder's form of an inner call, entered at depth 2
+    // with ra at the second return point, as the game's entry blocks dispatch
+    // one: its own inner calls return to that address four times with sp in
+    // its frames before it does with its caller's. The original must replay to
+    // that last return (backAtCaller); a record bent to end at the first fails.
+    namespace recursiontest
+    {
+        constexpr uint32_t kFunction = 0x00004C00u, kFirstReturn = 0x00004C40u, kSecondReturn = 0x00004C60u;
+        constexpr uint32_t kCount = 0x00005000u, kCallerReturn = 0x00004F00u, kSp = 0x01F00000u;
+        constexpr uint32_t kFrame = 0x10u, kDepth = 2u, kCountBefore = 5u, kCalls = 7u; // (1 + 2 * (1 + 2))
+
+        void traced(uint8_t *rdram, R5900Context *ctx, PS2Machine *)
+        {
+            auto word = [&](uint32_t address) -> uint32_t & { return *reinterpret_cast<uint32_t *>(rdram + address); };
+            auto sp = [&] { return static_cast<uint32_t>(ee::gpr64(ctx, ee::reg::sp)); };
+            auto load = [&](uint32_t address) { fncheck::traceRead(address, 4u); return word(address); };
+            auto store = [&](uint32_t address, uint32_t value) { fncheck::traceWrite(address, 4u); word(address) = value; };
+            switch (ctx->pc)
+            {
+            case kFirstReturn: goto firstReturn;
+            case kSecondReturn: goto secondReturn;
+            default: break;
+            }
+        start:
+            ee::setGpr64(ctx, ee::reg::sp, sp() - kFrame);
+            store(sp(), static_cast<uint32_t>(ee::gpr64(ctx, ee::reg::ra)));
+            store(sp() + 4u, static_cast<uint32_t>(ee::gpr64(ctx, ee::reg::a0)));
+            store(kCount, load(kCount) + 1u);
+            if (static_cast<uint32_t>(ee::gpr64(ctx, ee::reg::a0)) == 0u)
+            {
+                ee::setGpr64(ctx, ee::reg::v0, 0u);
+                goto leave;
+            }
+            ee::setGpr64(ctx, ee::reg::a0, load(sp() + 4u) - 1u);
+            ee::setGpr64(ctx, ee::reg::ra, kFirstReturn);
+            goto start;
+        firstReturn:
+            ee::setGpr64(ctx, ee::reg::a0, load(sp() + 4u) - 1u);
+            ee::setGpr64(ctx, ee::reg::ra, kSecondReturn);
+            goto start;
+        secondReturn:
+            ee::setGpr64(ctx, ee::reg::v0, load(sp() + 4u));
+        leave:
+            ee::setGpr64(ctx, ee::reg::ra, load(sp()));
+            ee::setGpr64(ctx, ee::reg::sp, sp() + kFrame);
+            ctx->pc = static_cast<uint32_t>(ee::gpr64(ctx, ee::reg::ra));
+        }
+
+        int32_t good(uint32_t depth)
+        {
+            *ee::at<uint32_t>(kCount) += 1u;
+            if (depth == 0u)
+                return 0;
+            good(depth - 1u);
+            good(depth - 1u);
+            return static_cast<int32_t>(depth);
+        }
+        int32_t returnsInnerResult(uint32_t depth)
+        {
+            *ee::at<uint32_t>(kCount) += 1u;
+            if (depth == 0u)
+                return 0;
+            returnsInnerResult(depth - 1u);
+            return returnsInnerResult(depth - 1u);
+        }
+        int32_t oneInnerCall(uint32_t depth)
+        {
+            *ee::at<uint32_t>(kCount) += 1u;
+            if (depth == 0u)
+                return 0;
+            oneInnerCall(depth - 1u);
+            return static_cast<int32_t>(depth);
+        }
+
+        // The call as the recorder keeps it, entered with ra at `returnTo`.
+        Record record(uint32_t returnTo)
+        {
+            Record r;
+            ee::setGpr64(&r.entry, ee::reg::a0, kDepth);
+            ee::setGpr64(&r.entry, ee::reg::sp, kSp);
+            ee::setGpr64(&r.entry, ee::reg::ra, returnTo);
+            r.entry.pc = kFunction;
+            r.deadLow = kSp - fncheck::kStackWindow;
+            Line in;
+            in.address = kCount;
+            in.mask = 0x000Fu;
+            std::memcpy(in.bytes, &kCountBefore, 4);
+            r.inputs.push_back(in);
+            Line out = in;
+            const uint32_t after = kCountBefore + kCalls;
+            std::memcpy(out.bytes, &after, 4);
+            r.outputs.push_back(out);
+            r.exit = r.entry;
+            ee::setGpr64(&r.exit, ee::reg::v0, kDepth);
+            ee::setGpr64(&r.exit, ee::reg::a0, 0u); // (the last inner call's depth)
+            r.exit.pc = returnTo;
+            return r;
+        }
+    }
+
+    // 0 if the original and the good version pass on the inner call's record
+    // and every broken one fails, as must be.
+    int selfTestRecursion(PS2Machine &runtime)
+    {
+        using namespace recursiontest;
+        g_calleeReadsOn = false; // (a callee probe needs the game's traced originals)
+        g_game = game::Game::Ai;
+        fncheck::setTracedGame(game::Game::Ai);
+        Function fn;
+        fn.address = kFunction;
+        fn.name = "recursionSelfTest";
+        fn.status = game::readable::Status::Draft;
+        fn.returnKind = ee::ReturnKind::Int32;
+        fn.traced = &traced;
+        g_function = &fn;
+        int wrong = 0;
+        auto expect = [&](const char *what, bool wantOk, const Outcome &o)
+        {
+            const bool right = o.ok == wantOk;
+            wrong += right ? 0 : 1;
+            std::printf("recursion self-test: %-58s %s%s%s\n", what, o.ok ? "passes" : "fails", right ? "" : "  <- WRONG",
+                        o.ok ? "" : (": " + o.why).c_str());
+        };
+        const Record outer = record(kCallerReturn), inner = record(kSecondReturn);
+        expect("the traced original, called from elsewhere", true, replay(fn, outer, Who::Original, 0xA5u, runtime));
+        expect("the traced original, an inner call (ra its own return point)", true,
+               replay(fn, inner, Who::Original, 0xA5u, runtime));
+        // (what a replay ended at the return address alone gives: the first inner call back there, of depth 0,
+        // two frames down and four calls counted)
+        Record bent = inner;
+        ee::setGpr64(&bent.exit, ee::reg::v0, 0u);
+        ee::setGpr64(&bent.exit, ee::reg::sp, kSp - 2u * kFrame);
+        const uint32_t countThere = kCountBefore + 4u;
+        std::memcpy(bent.outputs[0].bytes, &countThere, 4);
+        expect("the traced original, the record ended at an inner return", false,
+               replay(fn, bent, Who::Original, 0xA5u, runtime));
+        struct Case
+        {
+            const char *what;
+            PS2Machine::RecompiledFunction readable;
+            bool ok;
+        };
+        const Case cases[] = {
+            {"the readable version, the inner call", &ee::entry<&good>, true},
+            {"returns its last inner call's result", &ee::entry<&returnsInnerResult>, false},
+            {"one inner call fewer", &ee::entry<&oneInnerCall>, false},
+        };
+        for (const Case &c : cases)
+        {
+            fn.readable = c.readable;
+            expect(c.what, c.ok, replay(fn, inner, Who::Readable, 0xA5u, runtime));
+            if (c.ok)
+                expect("(with the second fill)", true, replay(fn, inner, Who::Readable, 0x5Au, runtime));
+        }
+        g_function = nullptr;
+        std::printf("recursion self-test: %s\n", wrong ? "FAILED" : "ok");
+        return wrong ? 1 : 0;
+    }
+
     void list()
     {
         for (const Function *f : game::readable::functions())
@@ -5436,6 +5621,8 @@ int main(int argc, char **argv)
         }
         else if (arg == "--self-test-stops")
             options.selfTestStops = true;
+        else if (arg == "--self-test-recursion")
+            options.selfTestRecursion = true;
         else if (arg == "--list")
         {
             for (Function *f : game::readable::functions())
@@ -5446,7 +5633,7 @@ int main(int argc, char **argv)
         else if (!arg.empty() && arg[0] == '-')
         {
             std::cerr << "usage: zx-fncheck [--only fn] [--limit n] [--show n] [--list] [--cycles] [--semantic] [--no-callee-reads] [--frame-reads-out dir] [--frame-reads-in dir] [--frame-reads-only] [--no-frame-residue] [--markers] [--safepoints [p [c]]] [--safepoints-paths n] "
-                         "[--call-blocks] [--call-timeout s] [--max-mem-mb mb] [--runaway k] [--generate fn n] [--self-test-stops] <recording|folder>..."
+                         "[--call-blocks] [--call-timeout s] [--max-mem-mb mb] [--runaway k] [--generate fn n] [--self-test-stops] [--self-test-recursion] <recording|folder>..."
                       << std::endl;
             return 2;
         }
@@ -5472,7 +5659,7 @@ int main(int argc, char **argv)
             files.push_back(p);
     }
     std::sort(files.begin(), files.end());
-    if (files.empty() && options.generate.empty() && !options.selfTestStops)
+    if (files.empty() && options.generate.empty() && !options.selfTestStops && !options.selfTestRecursion)
     {
         std::cerr << "no recordings given" << std::endl;
         return 2;
@@ -5496,6 +5683,8 @@ int main(int argc, char **argv)
     uploadVu0Memory(runtime);
     if (options.selfTestStops)
         return selfTestStops(runtime);
+    if (options.selfTestRecursion)
+        return selfTestRecursion(runtime);
     bool anyFailure = false;
     if (!options.generate.empty() && !generate(options.generate, options.generated, runtime))
         anyFailure = true;

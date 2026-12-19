@@ -9,7 +9,9 @@
 // graphics workers and the window thread, to see where a frame's wall time
 // goes and which threads wait for which. Off unless started (ZX_CONTROL
 // "ftrace start" / "ftrace stop FILE"); a mark costs one relaxed load when
-// off. tools/ftrace.py in the game repo reads the file.
+// off. tools/ftrace.py in the game repo reads the file. ZX_FTRACE=<file>
+// records from the start of the process instead (frame_trace.cpp), for a
+// cold start; tools/perf/framepath.py and coldstart.py read it.
 namespace zx::ftrace
 {
     enum Kind : uint16_t

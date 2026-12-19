@@ -162,6 +162,22 @@ void register_boot_config_tests()
             }
         });
 
+        tc.Run("the renderer's scale: 2x with Full Height is 2 by 3 on Android, all else the resolution", [](TestCase &t)
+        {
+            zx::app::Settings settings;
+            for (int resolution = 1; resolution <= 4; ++resolution)
+                for (const bool fullHeight : {false, true})
+                {
+                    settings.internalResolution = resolution;
+                    settings.fullHeight = fullHeight;
+                    const std::string own = std::to_string(resolution);
+                    const std::string at = own + (fullHeight ? "x, full height" : "x");
+                    t.Equals(zx::app::rendererScale(settings, false), own, "Mac and Windows: " + at);
+                    t.Equals(zx::app::rendererScale(settings, true), resolution == 2 && fullHeight ? std::string("2x3") : own,
+                             "Android: " + at);
+                }
+        });
+
         tc.Run("the app's settings to a game's BootConfig: its options, folders and renderer", [](TestCase &t)
         {
             namespace app = zx::app;

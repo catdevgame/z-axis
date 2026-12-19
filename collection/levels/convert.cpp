@@ -2,6 +2,8 @@
 // Inline's converter, which the other two games' build on (levels/
 // convert_dm2.cpp, convert_bmx.cpp). Ported from the tooling's
 // ai_level_convert.py, the reference.
+#include "collection/levels/rounding.h"
+
 #include "converter.h"
 
 #include "collection/levels/arithmetic.h"
@@ -50,7 +52,7 @@ namespace zx::app::levels
 
         // AI's sky: the panorama part's render class 3, the instance a decoration
         // with the sky bit; the fog's alpha the stock levels' 24, from 240 to 360 m.
-        const SkyForm kAiSky = {kPartFlagsSky, kInstanceDecoration | kInstanceSky, 24, 240.0, 360.0, 1000.0, &aiGlobalsTags};
+        const SkyForm kAiSky = {kPartFlagsSky, kInstanceDecoration | kInstanceSky, 24, 240.0, 360.0, 1000.0, &aiGlobalsTags, 1000.0, 1000.0};
 
         // AI's props: the class's tag bytes 4 and 5 are the first and later
         // impact sounds (createDynamicsObject: + 0x40 in the level's bank),
@@ -181,10 +183,10 @@ namespace zx::app::levels
         return words;
     }
 
-    Chunk aiMaterial(const std::string &name, const std::string &texture, bool twoSided, const std::optional<Bytes> &layer)
+    Chunk aiMaterial(const std::string &name, const std::string &texture, bool twoSided, const std::optional<Bytes> &layer, bool decal)
     {
         ByteWriter w;
-        w.u32(twoSided ? 0x2 : 0).u32(nameHash(name)).bytes(kMaterialColours, sizeof kMaterialColours).f32(0.1).f32(1.0).zeros(16).u32(1);
+        w.u32((twoSided ? 0x2 : 0) | (decal ? kMatiDecal : 0)).u32(nameHash(name)).bytes(kMaterialColours, sizeof kMaterialColours).f32(0.1).f32(1.0).zeros(16).u32(1);
         for (uint32_t word : layerState(kOpaqueLayerState, layer))
             w.u32(word);
         w.u32(nameHash(texture)).u32(0).u32(0).zeros(28 * 3);
@@ -352,6 +354,8 @@ namespace zx::app::levels
         s.baseColour = base;
         s.layer = layerOf(tags);
         s.word = tagWordOf(tags);
+        s.loose = hasTag(tags, "nocollide");
+        s.decal = hasTag(tags, "decal");
         for (const auto &[word, kind] : {std::pair<const char *, int>{"qp", 1}, {"spine", 2}, {"slope", 3}, {"wall", 8}})
         {
             auto it = tags.find(word);
@@ -371,6 +375,56 @@ namespace zx::app::levels
         s.source = index;
         m_surfaces.push_back(std::move(s));
         return static_cast<int>(m_surfaces.size()) - 1;
+    }
+
+    namespace
+    {
+        // A #globals node's tags (SourceGlobals.of_tags in the tooling).
+        std::optional<double> numberTag(const TagMap &tags, const char *key)
+        {
+            double value = 0;
+            const auto it = tags.find(key);
+            if (it == tags.end() || !it->second.hasText || !parseFloat(it->second.text, value))
+                return std::nullopt;
+            return value;
+        }
+
+        std::optional<std::array<int, 3>> colourTag(const TagMap &tags, const char *key)
+        {
+            const auto it = tags.find(key);
+            if (it == tags.end() || !it->second.hasText)
+                return std::nullopt;
+            std::array<int, 3> out{};
+            size_t at = 0;
+            for (size_t k = 0; k < 3; ++k)
+            {
+                const size_t comma = it->second.text.find(',', at);
+                double value = 0;
+                if ((comma == std::string::npos) != (k == 2) || !parseFloat(it->second.text.substr(at, comma - at), value))
+                    return std::nullopt;
+                out[k] = static_cast<int>(std::min(255.0, std::max(0.0, std::trunc(value))));
+                at = comma + 1;
+            }
+            return out;
+        }
+
+        SourceGlobals sourceGlobalsOf(const TagMap &tags)
+        {
+            SourceGlobals g;
+            g.clear = colourTag(tags, "clear").value_or(std::array<int, 3>{});
+            const auto fog = colourTag(tags, "fog");
+            const auto alpha = numberTag(tags, "alpha"), start = numberTag(tags, "start"), end = numberTag(tags, "end"),
+                       far = numberTag(tags, "far");
+            if (fog && alpha && *alpha >= 1 && start && end && far)
+            {
+                g.fog = *fog;
+                g.fogAlpha = static_cast<int>(std::min(255.0, std::trunc(*alpha)));
+                g.fogStart = *start;
+                g.fogEnd = *end;
+                g.farClip = *far;
+            }
+            return g;
+        }
     }
 
     void LevelConverter::readModel()
@@ -427,6 +481,11 @@ namespace zx::app::levels
                 if (auto it = tags.find("fov"); it != tags.end() && it->second.hasText && parseFloat(it->second.text, fov) && std::isfinite(fov))
                     c.fov = static_cast<int>(std::min(179.0, std::max(1.0, std::trunc(fov))));
                 cameras.push_back(c);
+                continue;
+            }
+            if (tags.count("globals"))
+            {
+                m_sourceGlobals = sourceGlobalsOf(tags);
                 continue;
             }
             if (!mesh)
@@ -517,6 +576,7 @@ namespace zx::app::levels
         pl.hidden = hasTag(tags, "hidden");
         pl.sky = sky;
         pl.dynamics = dynamics;
+        pl.mirrored = hasTag(tags, "mirrored");
         m_placements.push_back(std::move(pl));
     }
 
@@ -788,6 +848,23 @@ namespace zx::app::levels
         m_globals = g;
     }
 
+    void LevelConverter::useSourceGlobals(const SourceGlobals &source)
+    {
+        if (!m_globals) // (a level with no sky)
+            LevelConverter::useSkyLook(SkyLook{source.clear, source.clear});
+        Globals &g = *m_globals;
+        g.clear = source.clear;
+        g.fogAlpha = 0;
+        if (source.fogAlpha > 0 && m_sky->mostFogFar > 0)
+        {
+            g.fog = source.fog;
+            g.fogAlpha = source.fogAlpha;
+            g.fogStart = source.fogStart;
+            g.fogEnd = source.fogEnd;
+            g.farClip = std::max(g.fogEnd, std::min(m_sky->mostFogFar, std::max(m_sky->leastFogFar, source.farClip)));
+        }
+    }
+
     ScenePoint LevelConverter::globalsPoint()
     {
         ScenePoint p;
@@ -835,13 +912,31 @@ namespace zx::app::levels
         return definition.game == m_dynamics->game && !definition.instanceTags.empty() ? definition.instanceTags : m_dynamics->instanceTags;
     }
 
+    std::vector<int> LevelConverter::surfacesOf(const Piece &piece) const
+    {
+        // as its faces come, the blended ones last
+        std::set<int> seen;
+        std::vector<int> out;
+        for (const auto &f : piece.faces)
+            if (seen.insert(f[0]).second)
+                out.push_back(f[0]);
+        std::stable_partition(out.begin(), out.end(), [this](int s) { return !m_surfaces[static_cast<size_t>(s)].blended(); });
+        return out;
+    }
+
+    bool LevelConverter::blendsOver(const Piece &piece) const
+    {
+        return std::any_of(piece.faces.begin(), piece.faces.end(), [this](const auto &f)
+                           {
+                               const Surface &s = m_surfaces[static_cast<size_t>(f[0])];
+                               return s.blended() && !s.decal;
+                           });
+    }
+
     GeoObject LevelConverter::geoObject(const Piece &piece, uint32_t objectId)
     {
         const uint32_t partId = objectId + 1;
-        std::set<int> surfaceSet;
-        for (const auto &f : piece.faces)
-            surfaceSet.insert(f[0]);
-        const std::vector<int> surfaces(surfaceSet.begin(), surfaceSet.end());
+        const std::vector<int> surfaces = surfacesOf(piece);
         std::map<int, int> local;
         for (size_t i = 0; i < surfaces.size(); ++i)
             local[surfaces[i]] = static_cast<int>(i);
@@ -851,7 +946,7 @@ namespace zx::app::levels
         for (const auto &f : piece.faces)
         {
             const Surface &s = m_surfaces[static_cast<size_t>(f[0])];
-            part.faces.push_back(Face::make(local[f[0]], f[1], f[2], f[3], piece.collides, s.facesTwoSided || s.twoSided));
+            part.faces.push_back(Face::make(local[f[0]], f[1], f[2], f[3], piece.collides && !s.loose, s.facesTwoSided || s.twoSided));
         }
         for (int s : surfaces)
         {
@@ -924,7 +1019,7 @@ namespace zx::app::levels
         for (int s : surfaces)
         {
             const Surface &surface = m_surfaces[static_cast<size_t>(s)];
-            materials.push_back(aiMaterial(surface.name, surface.texture, surface.twoSided, surface.layer));
+            materials.push_back(aiMaterial(surface.name, surface.texture, surface.twoSided, surface.layer, surface.decal));
         }
         GeoObject obj;
         obj.header = objectHeader(piece, objectId);
@@ -956,12 +1051,12 @@ namespace zx::app::levels
             Part &part = obj.parts[0].part;
             std::vector<Vec3> world;
             for (const Vec3 &p : part.positions)
-                world.push_back(plus(quatRotate(inst.rotation, p), inst.position));
+                world.push_back(inst.world(p));
             // one record per tagged face edge, as the stock levels have it
             TagBuffer buffer;
             buffer.indices.assign(3 * part.faces.size(), -1);
             for (size_t f = 0; f < part.faces.size(); ++f)
-                for (size_t k = 0; k < 3; ++k)
+                for (size_t k = 0; k < 3 && (part.faces[f].flags & Face::kCollides); ++k)
                 {
                     const Vec3 &a = world[part.faces[f].vertices[k]], &b = world[part.faces[f].vertices[(k + 1) % 3]];
                     const EdgeMark *mark = nullptr;
@@ -1035,6 +1130,55 @@ namespace zx::app::levels
         const double length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         c.rotation = lookRotation({d[0] / length, d[1] / length, d[2] / length});
         return c;
+    }
+
+    std::vector<LevelConverter::Floor> LevelConverter::floors() const
+    {
+        std::vector<Floor> out;
+        for (const Placement &placement : m_placements)
+        {
+            if (!placement.collides || placement.sky || placement.dynamics)
+                continue;
+            for (const Piece &piece : m_pieces[placement.pieces].second)
+            {
+                std::vector<Vec3> world;
+                world.reserve(piece.positions.size());
+                for (const Vec3 &v : piece.positions)
+                    world.push_back(plus(quatRotate(placement.rotation, placement.mirrored ? mirror(v) : v), placement.position));
+                for (const std::array<int, 4> &f : piece.faces)
+                {
+                    if (m_surfaces[static_cast<size_t>(f[0])].loose)
+                        continue;
+                    const Vec3 &a = world[static_cast<size_t>(f[1])], &b = world[static_cast<size_t>(f[2])], &c = world[static_cast<size_t>(f[3])];
+                    const double up = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]); // (y grows down)
+                    if (placement.mirrored ? up > 0 : up < 0)
+                        out.push_back({std::min({a[0], b[0], c[0]}), std::max({a[0], b[0], c[0]}), std::min({a[2], b[2], c[2]}),
+                                       std::max({a[2], b[2], c[2]}), a, b, c});
+                }
+            }
+        }
+        return out;
+    }
+
+    std::optional<double> LevelConverter::floorBelow(const std::vector<Floor> &floors, const Vec3 &p)
+    {
+        std::optional<double> best;
+        for (const Floor &f : floors)
+        {
+            if (!(f.x0 <= p[0] && p[0] <= f.x1 && f.z0 <= p[2] && p[2] <= f.z1))
+                continue;
+            const Vec3 &a = f.a, &b = f.b, &c = f.c;
+            const double d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+            const double u = ((b[2] - c[2]) * (p[0] - c[0]) + (c[0] - b[0]) * (p[2] - c[2])) / d;
+            const double v = ((c[2] - a[2]) * (p[0] - c[0]) + (a[0] - c[0]) * (p[2] - c[2])) / d;
+            const double w = 1.0 - u - v;
+            if (u < 0 || v < 0 || w < 0)
+                continue;
+            const double y = u * a[1] + v * b[1] + w * c[1];
+            if (y >= p[1] - 0.1 && (!best || y < *best))
+                best = y;
+        }
+        return best;
     }
 
     std::vector<ScenePoint> LevelConverter::cameraPoints()
@@ -1151,6 +1295,8 @@ namespace zx::app::levels
                         skyPieces.push_back(&p);
             if (const std::optional<SkyLook> look = skyLookOf(skyPieces))
                 useSkyLook(*look);
+            if (m_sourceGlobals)
+                useSourceGlobals(*m_sourceGlobals);
         }
         std::vector<Texture *> textures;
         for (Texture &t : m_textures)
@@ -1200,6 +1346,7 @@ namespace zx::app::levels
         std::vector<Instance> instances;
         std::vector<size_t> skies; // (index into instances)
         std::vector<size_t> skyObjects;
+        std::vector<bool> late; // (per instance: it blends over other objects)
         for (const Placement &pl : m_placements)
             for (size_t n = 0; n < objectsOf[pl.pieces].size(); ++n)
             {
@@ -1220,7 +1367,10 @@ namespace zx::app::levels
                     inst.flags = m_dynamics->instanceFlags;
                     inst.tags = dynamicsInstanceTags(*m_pieces[pl.pieces].second[n].dynamics);
                 }
+                if (pl.mirrored)
+                    inst.setMirrored(obj.header);
                 instances.push_back(std::move(inst));
+                late.push_back(blendsOver(m_pieces[pl.pieces].second[n]));
             }
         // A sky sits at the level's centre (the game moves it to the camera
         // each frame: its place only sets its box).
@@ -1240,6 +1390,18 @@ namespace zx::app::levels
                 moved.flags = inst.flags;
                 inst = std::move(moved);
             }
+        }
+        if (m_engine == Engine::Zge2)
+        {
+            // DM2 has no kMatiDecal and draws the objects with a blended
+            // material in the order they are placed: a road with a stain
+            // comes before the snow that blends over the road.
+            std::vector<Instance> ordered;
+            for (const bool last : {false, true})
+                for (size_t i = 0; i < instances.size(); ++i)
+                    if (late[i] == last)
+                        ordered.push_back(std::move(instances[i]));
+            instances = std::move(ordered);
         }
         tagEdges(geo, instances);
         Instances ins;

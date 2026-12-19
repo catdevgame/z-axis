@@ -56,6 +56,14 @@ namespace zx::app
         WindowModes,      // a window and full screen to switch between
         Borderless,       // a borderless window covering the display (macOS, Windows)
         FrameInterpolation, // pictures between the game's frames: not on Android, whose warp smears the real ones (1.5.0's list, 13)
+        // The player's own copy in a folder of its own, where its files can
+        // be kept beside the program (the Games page's Keep Files row,
+        // collection/keep_files.h): Windows. Not under RecompLauncher, whose
+        // folder wins (collection/recomplauncher.h), nor on Android (an
+        // app's storage is the system's). On the Mac the folder beside the
+        // app is /Applications: portable mode is there by hand only
+        // (a portable.txt beside the .app), with no row.
+        KeepFilesChoice,
         // A bottom screen up now: a dual-screen handheld's second display, or
         // the Map Window open on a computer (its painter's pictures,
         // runtime/panel_snapshot.h bottomScreenUp); rows that need it come and
@@ -82,8 +90,11 @@ namespace zx::app
     // The same for the folders a boot of the game would be given (releaseFolders):
     // the menu's, before the game boots.
     Installed findInstalled(const BootFolders &folders);
-    // Only the platform's (the menu's rows, before any game has booted).
+    // Only the platform's (the menu's rows, before any game has booted);
+    // `getEnv`: the environment (RecompLauncher's word), the process's own
+    // when none is given.
     Installed platformInstalled();
+    Installed platformInstalled(const GetEnv &getEnv);
 
     // What `option` needs in `gameId` (Need::Nothing: the game's own).
     Need needOf(std::string_view gameId, GameOption option);

@@ -107,6 +107,9 @@ namespace zx
             "ZX_DEV_START_SKATER",
             "ZX_DEV_START_SKATE",
             "ZX_DEV_START_QUIT",
+            // The start with no menu of the game's walked (each game's
+            // devstart override): Custom Freeplay's.
+            "ZX_DEV_START_DIRECT",
             // DM2's park read from a host file instead of the memory card
             // (dave_mirra_saves.cpp): the Custom Freeplay map's.
             "ZX_DM2_PARK_FILE",
@@ -117,6 +120,13 @@ namespace zx
             // player's save (aggressive_inline_devstart.cpp): the Custom
             // Freeplay map's.
             "ZX_AI_KEEP_LEVEL_RECORDS",
+            // The level's objects settled before AI's skater is placed at a
+            // start (games/aggressive/skater/player_setup.cpp): a Custom
+            // Freeplay map made in another game.
+            "ZX_AI_SETTLED_START",
+            // More draws a frame (engine/zge/render/draw.cpp): a Custom
+            // Freeplay map made in another game, which has no zones.
+            "ZX_MAP_DRAW_ROOM",
             // DM2's start keeping the row's level's saved records for the
             // player's save (dave_mirra_devstart.cpp): the Custom Freeplay map's.
             "ZX_DM2_KEEP_LEVEL_RECORDS",

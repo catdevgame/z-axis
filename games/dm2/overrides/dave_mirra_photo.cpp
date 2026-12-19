@@ -243,6 +243,12 @@ namespace dave_mirra::photo
             std::cout << "[dave-mirra] photo on" << (p.fromKey ? " (key)" : " (pause menu)") << ": player " << p.player
                       << ", eye " << eye.x << " " << eye.y << " " << eye.z << ", fov " << fov << ", rows within " << apart
                       << " of the game's" << std::endl;
+            // (where the player stands: tools/checks/level_sheets.py's check of a level's start)
+            constexpr uint32_t kRiderPosition = 0x1040u; // Rider's physics position
+            uint32_t rider = 0;
+            float at[3] = {};
+            if (readBytes(rdram, sym::dm2::g_riders, &rider, sizeof(rider)) && readBytes(rdram, rider + kRiderPosition, at, sizeof(at)))
+                std::cout << "[photo] player one at " << at[0] << " " << at[1] << " " << at[2] << std::endl;
         }
 
         void finish(uint8_t *rdram)

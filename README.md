@@ -55,6 +55,9 @@ apps are not signed by Apple or Microsoft, so each system asks once before the f
    keep games. Start the app from the extracted folder, not from inside the zip.
 2. Open `Z-Axis Collection.exe`. Windows says "Windows protected your PC" (Microsoft Defender SmartScreen):
    click More info, then Run anyway. It asks only this once.
+3. Your settings, saves and set-up games go in your user folder (`%APPDATA%\Z-Axis Collection`). To keep them in
+   the app's own folder instead (on a USB drive or another disk, with nothing in AppData), set Settings > Games >
+   Keep Files to Beside the App, on the page the first start opens: "Where your files are kept", below.
 
 **Android**
 
@@ -81,6 +84,32 @@ GameCube Disc). Settings > Games checks, repairs or removes a game's files. Your
 folder: deleting the app leaves them, and a new version finds them. When a new version makes some of a game's extras
 differently, it makes those again at its first start from the Xbox and GameCube images you set them up from (the
 Games page shows it); if an image is not there any more, its extras stay as they were and the app asks for it.
+
+**Where your files are kept**
+
+Settings, controls, saves, the set-up games, mods, recordings and logs are one folder, the support folder above.
+
+- Windows: Settings > Games > Keep Files chooses where it is. Your User Folder is `%APPDATA%\Z-Axis Collection`.
+  Beside the App is a `Z-Axis Collection Data` folder next to `Z-Axis Collection.exe` (a `portable.txt` beside the
+  program says so; making that file by hand before the first start does the same). Choosing the other one asks once,
+  moves everything there and starts the app again: on the same drive the folder is renamed, to another drive it is
+  copied, every file checked against the original, and only then is the old folder removed. Nothing is changed, and
+  the row says why, when the app's folder cannot be written (under Program Files, say), when the other place already
+  holds files, when its drive has no room, or when the move would go through a link (the folder itself a link or
+  junction, or a link among your files on the way to another drive: move those yourself). The app never removes a
+  folder whose files it has not found, each the same, in the other place; if a start cannot finish a move, it tells you
+  and your files stay where they were. Beside the App the app writes nothing in your user folders: screenshots
+  go to a `Screenshots` folder in `Z-Axis Collection Data` instead of Pictures (those already in Pictures stay there).
+  Windows and the graphics driver keep small shader caches of their own for every program that draws with the graphics
+  card (`%LOCALAPPDATA%\D3DSCache`, and the driver's, such as `NVIDIA\DXCache`): those are the system's, the app cannot
+  move them, and nothing of yours is in them. An update leaves the folder and `portable.txt` as they are.
+- Mac: there is no row (the folder beside the app is Applications). An empty file named `portable.txt` next to
+  `Z-Axis Collection.app` does the same by hand: the app then keeps everything, logs too, in `Z-Axis Collection Data`
+  next to it. It moves nothing: to bring a setup along, quit the app and move what is in `~/Library/Application
+  Support/Z-Axis Collection` into that folder yourself. macOS itself remembers the file dialog's last folder in
+  `~/Library/Preferences`.
+- Android keeps the app's files in the app's own storage, and RecompLauncher in the folder it gives the app: neither
+  has the row, and `portable.txt` changes nothing there.
 
 **Updates**
 

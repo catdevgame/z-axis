@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include "runtime/boot_config.h"
 #include "sym/zge/render/draw.cpp.h"
 
 namespace zge
@@ -358,15 +359,32 @@ namespace zge
         uint32_t colourWord(const Node &node) { return *reinterpret_cast<const uint32_t *>(node.colour); }
     }
 
+    namespace
+    {
+        // The draw room option (ZX_MAP_DRAW_ROOM=1: a map made from another
+        // game's level). A full bucket takes no more draws, and the first
+        // holds 512: the games' own levels stay under it by their visibility
+        // zones or their far clip, and a converted level has neither
+        // (Cloverleaf in BMX XXX filled it and lost the ground under the
+        // rider). Four times the room holds every part a converted level may
+        // have (the converters' parts in view, 1,083 at most).
+        uint32_t drawRoom()
+        {
+            const char *on = zx::boot::text("ZX_MAP_DRAW_ROOM");
+            return on && on[0] == '1' ? 4u : 1u;
+        }
+    }
+
     // initDrawBuckets (initTerrain): every bucket's draws allocated from the
     // heap by its capacity, bucket 2's add and draw hooks (not in ZGE2, which
     // has no sorted bucket) and the shadow bucket's draw hook set. Always 1.
     uint32_t initDrawBuckets()
     {
         *g_drawBucketsReady = 1;
+        const int32_t room = static_cast<int32_t>(drawRoom());
         for (uint32_t index = 0; index < kDrawBucketCount; ++index)
         {
-            const int32_t capacity = (*g_bucketCapacities)[index];
+            const int32_t capacity = (*g_bucketCapacities)[index] * room;
             const ee::Ptr<BucketDraw> draws(heapAllocate(static_cast<uint32_t>(capacity * sizeof(BucketDraw))));
             DrawBucket &bucket = bucketAt(index);
             bucket.begin = draws;

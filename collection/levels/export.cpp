@@ -1,5 +1,7 @@
 // A level as a model in the converters' terms (collection/levels/export.h),
 // ported from the tooling's zge_level_gltf.py (the reference).
+#include "collection/levels/rounding.h"
+
 #include "collection/levels/export.h"
 
 #include "collection/levels/scene.h"
@@ -86,6 +88,60 @@ namespace zx::app::levels
         // level-point camera stands 5 m above it; y grows down).
         constexpr double kDm2CameraLift = -5.0;
 
+        // The level's clear colour and fog as its game shows them, as a
+        // #globals node's name (zge_level_gltf.py level_globals): each game's
+        // Globals record is its converter's. AI without one takes its
+        // camera's defaults; DM2 draws no fog planes; BMX XXX clears to black.
+        std::string globalsNode(Engine engine, const std::vector<ScenePoint> &points)
+        {
+            const auto it = std::find_if(points.begin(), points.end(),
+                                         [](const ScenePoint &p) { return p.kind == kGlobalsPoint && p.name == 0 && p.index == 0; });
+            const Bytes tags = it == points.end() ? Bytes() : it->tags;
+            std::array<int, 3> clear{}, fog{};
+            int alpha = 0;
+            double start = 0, end = 0, far = 0;
+            if (engine == Engine::Zge3 && tags.size() < 28)
+            {
+                fog = {0x70, 0x70, 0x70};
+                alpha = 0x18;
+                start = 170.0, end = 250.0, far = 1000.0;
+            }
+            else if (tags.size() < 20)
+                return {};
+            else
+            {
+                for (size_t k = 0; k < 3; ++k)
+                {
+                    clear[k] = engine == Engine::Zge4 ? 0 : tags[4 + k];
+                    fog[k] = tags[8 + k];
+                }
+                if (engine == Engine::Zge3)
+                {
+                    alpha = static_cast<int>(readF32(tags, 12));
+                    start = readF32(tags, 16), end = readF32(tags, 20), far = readF32(tags, 24);
+                }
+                else if (engine == Engine::Zge4)
+                {
+                    alpha = tags[11];
+                    end = far = readF32(tags, 16);
+                    start = far - static_cast<double>(readF32(tags, 12));
+                }
+            }
+            auto colour = [](const std::array<int, 3> &c)
+            { return std::to_string(c[0]) + "," + std::to_string(c[1]) + "," + std::to_string(c[2]); };
+            std::string name = "Globals#globals#clear=" + colour(clear);
+            if (alpha > 0)
+                name += "#fog=" + colour(fog) + "#alpha=" + std::to_string(alpha) + "#start=" + formatG(start) + "#end=" + formatG(end) +
+                        "#far=" + formatG(far);
+            return name;
+        }
+
+        // A BMP's width and height.
+        std::array<int, 2> bmpSides(const Bytes &data)
+        {
+            return {std::abs(static_cast<int>(readU32(data, 18))), std::abs(static_cast<int>(readU32(data, 22)))};
+        }
+
         Vec3 toModel(const Vec3 &p) { return {p[0], -p[1], -p[2]}; }
         Quat quatToModel(const Quat &q) { return {q[0], -q[1], -q[2], q[3]}; }
 
@@ -121,6 +177,8 @@ namespace zx::app::levels
             const uint32_t pixels = readU32(data, 10);
             const int32_t width = readS32(data, 18), height = readS32(data, 22);
             const int rowsCount = std::abs(height);
+            if (width < 0)
+                throw LevelError("a BMP of no width");
             Image img;
             img.width = width;
             img.height = rowsCount;
@@ -137,6 +195,15 @@ namespace zx::app::levels
                     palette.push_back({readU8(data, at + 2), readU8(data, at + 1), readU8(data, at),
                                        static_cast<uint8_t>(withAlpha ? readU8(data, at + 3) : 255)});
                 }
+                // A pixel past the palette the header counts (AI's lanterA01
+                // in MOVIE: 246 colours and a column of 246s; TELEPOLEA02 in
+                // MUSEUM): the file has no colour for it. The games read what
+                // their memory holds after the palette (readBmpImage takes
+                // room for the counted colours only); here it is the zero
+                // entry of a palette of all 1 << bpp colours, as the engine's
+                // own reader has it (zge/native/texture_library.cpp readBmp).
+                if (palette.size() < (size_t(1) << bpp))
+                    palette.resize(size_t(1) << bpp, Rgba{0, 0, 0, static_cast<uint8_t>(withAlpha ? 0 : 255)});
                 const size_t stride = (static_cast<size_t>(width) * bpp + 31) / 32 * 4;
                 for (int y = 0; y < rowsCount; ++y)
                 {
@@ -145,8 +212,6 @@ namespace zx::app::levels
                     {
                         const uint8_t byte = readU8(data, at + (bpp == 8 ? static_cast<size_t>(x) : static_cast<size_t>(x >> 1)));
                         const uint8_t index = bpp == 8 ? byte : (x % 2 == 0 ? byte >> 4 : byte & 15);
-                        if (index >= palette.size())
-                            throw LevelError("a BMP pixel past its palette");
                         img.pixels.push_back(palette[index]);
                     }
                 }
@@ -253,6 +318,7 @@ namespace zx::app::levels
         struct MaterialLook
         {
             bool bothSides = false;
+            bool decal = false; // kMatiDecal (not ZGE2's)
             std::optional<Bytes> state; // the first layer's 16 bytes when it blends or tests alpha
         };
 
@@ -260,6 +326,20 @@ namespace zx::app::levels
         {
             std::optional<uint32_t> texture;
             std::optional<std::string> sound;
+        };
+
+        // The part of its texture a material repeats: x, y, width, height and
+        // the width and height of the copy made of it; none: all of it.
+        using Region = std::optional<std::array<int, 6>>;
+
+        // drawnFacesOf's: which of a part's faces are drawn, the drawn triangles
+        // that are no face, and both by index (these after the part's faces) in
+        // the order the strips draw them.
+        struct DrawnFaces
+        {
+            std::vector<bool> drawn;
+            std::vector<Face> loose;
+            std::vector<int> order;
         };
 
         class Export
@@ -279,15 +359,17 @@ namespace zx::app::levels
             }
 
             void readTextures();
-            std::optional<int> texture(uint32_t id);
+            std::optional<int> texture(uint32_t id, const Region &region = {});
+            Region regionOf(const Chunk &mati, std::optional<uint32_t> id) const;
             std::string imageName(const std::string &name) const;
-            MaterialLook materialLook(const Chunk &mati) const;
+            MaterialLook materialLook(const Chunk &mati, std::optional<uint32_t> tid, bool water = false);
             MaterialLayer materialLayer(const Chunk &mati) const;
-            int material(std::optional<uint32_t> id, const Tags &tags);
+            int material(std::optional<uint32_t> id, const Tags &tags, const Region &region = {});
             Tags surfaceTags(const std::optional<Bytes> &record);
             std::optional<int> meshOf(const std::string &name, const Part &part, const std::optional<Chunk> &table,
-                                      const std::vector<int> &faces, bool withTags, MeshExtras extras);
-            void grindEdges(const Part &part, const std::optional<Chunk> &table, const Vec3 &position, const Quat &rotation);
+                                      const std::vector<int> &faces, bool withTags, MeshExtras extras, const std::vector<Face> &loose = {},
+                                      bool water = false, bool unseen = false, bool solid = false);
+            void grindEdges(const Part &part, const std::optional<Chunk> &table, const Vec3 &position, const Quat &rotation, bool mirrored);
 
             GameForm m_form;
             const LevelFiles &m_files;
@@ -299,8 +381,9 @@ namespace zx::app::levels
             };
             std::vector<Chunk> m_txr;
             std::map<uint32_t, LibraryEntry> m_library;
-            std::map<uint32_t, std::optional<int>> m_textures;
-            std::map<std::pair<std::optional<uint32_t>, Tags>, int> m_materials;
+            std::map<std::pair<uint32_t, Region>, std::optional<int>> m_textures;
+            std::set<uint32_t> m_keyedTextures; // DM2 TBMPs containing used magenta texels
+            std::map<std::tuple<std::optional<uint32_t>, Tags, Region>, int> m_materials;
             // (grind word, sound) -> segments, in the model's axes
             // the grind edges by (#grind word, sound, tag word)
             std::map<std::tuple<std::string, std::string, uint32_t>, std::vector<std::pair<Vec3, Vec3>>> m_edges;
@@ -324,19 +407,62 @@ namespace zx::app::levels
             }
         }
 
-        std::optional<int> Export::texture(uint32_t id)
+        // The GS's region repeat (WMS, WMT 3): texel (u & MINU) | MAXU. AI's
+        // and BMX XXX's walls, ropes and nets share a texture that way. A part
+        // under 8 texels is repeated to 8 in its copy, the least a texture has
+        // (zge_level_gltf.py region).
+        Region Export::regionOf(const Chunk &mati, std::optional<uint32_t> id) const
         {
-            if (auto it = m_textures.find(id); it != m_textures.end())
+            const Bytes state = slice(mati.data, m_form.matiLayer, 16);
+            if (!id || !m_library.count(*id) || state.size() < 16)
+                return std::nullopt;
+            const LibraryEntry &entry = m_library.at(*id);
+            if (entry.levels.empty() || (entry.levels[0]->tag != tag("TBMP") && entry.levels[0]->tag != tag("TZMP")) ||
+                entry.levels[0]->data.size() < 26)
+                return std::nullopt;
+            const std::array<int, 2> sides = bmpSides(entry.levels[0]->data);
+            const uint32_t a = readU32(state, 0), b = readU32(state, 4);
+            auto part = [](int side, uint32_t mode, uint32_t mask, uint32_t fix) -> std::array<int, 2>
+            {
+                if (mode == 3 && (mask & (mask + 1)) == 0 && (fix & mask) == 0 && static_cast<int>(fix + mask) < side)
+                    return {static_cast<int>(fix), static_cast<int>(mask + 1)};
+                return {0, side};
+            };
+            const std::array<int, 2> x = part(sides[0], a >> 10 & 3, a >> 14 & 0x3FF, b & 0x3FF);
+            const std::array<int, 2> y = part(sides[1], a >> 12 & 3, b >> 10 & 0x3FF, b >> 20 & 0x3FF);
+            if (x[1] == sides[0] && y[1] == sides[1])
+                return std::nullopt;
+            return std::array<int, 6>{x[0], y[0], x[1], y[1], std::max(x[1], 8), std::max(y[1], 8)};
+        }
+
+        std::optional<int> Export::texture(uint32_t id, const Region &region)
+        {
+            if (auto it = m_textures.find({id, region}); it != m_textures.end())
                 return it->second;
             const LibraryEntry &entry = m_library.at(id);
             std::optional<int> index;
             if (!entry.levels.empty() && (entry.levels[0]->tag == tag("TBMP") || entry.levels[0]->tag == tag("TZMP")))
             {
                 const Bytes &data = entry.levels[0]->data;
-                const uint32_t size = readU32(data, 2);
                 try
                 {
+                    const uint32_t size = readU32(data, 2);
                     Image img = decodeBmp(slice(data, 0, size), m_form.colourKey, entry.levels[0]->tag == tag("TZMP"));
+                    if (m_form.colourKey && entry.levels[0]->tag == tag("TBMP") &&
+                        std::any_of(img.pixels.begin(), img.pixels.end(), [](const Rgba &px) { return px[3] == 0; }))
+                        m_keyedTextures.insert(id);
+                    if (region)
+                    {
+                        const auto &[x0, y0, w, h, copyW, copyH] = *region;
+                        std::vector<Rgba> pixels;
+                        pixels.reserve(static_cast<size_t>(copyW) * static_cast<size_t>(copyH));
+                        for (int y = 0; y < copyH; ++y)
+                            for (int x = 0; x < copyW; ++x)
+                                pixels.push_back(img.at(x0 + x % w, y0 + y % h));
+                        img.width = copyW;
+                        img.height = copyH;
+                        img.pixels = std::move(pixels);
+                    }
                     char fallback[16];
                     std::snprintf(fallback, sizeof fallback, "tex%08x", id);
                     index = m_builder.image(imageName(entry.name.empty() ? fallback : entry.name), img.width, img.height,
@@ -347,7 +473,7 @@ namespace zx::app::levels
                     // a texture the export cannot decode is left out
                 }
             }
-            m_textures[id] = index;
+            m_textures[{id, region}] = index;
             return index;
         }
 
@@ -366,7 +492,7 @@ namespace zx::app::levels
             return out;
         }
 
-        MaterialLook Export::materialLook(const Chunk &mati) const
+        MaterialLook Export::materialLook(const Chunk &mati, std::optional<uint32_t> tid, bool water)
         {
             const Bytes &data = mati.data;
             uint32_t flags = 0;
@@ -374,11 +500,32 @@ namespace zx::app::levels
                 flags |= uint32_t(data[i]) << (8 * i);
             MaterialLook look;
             look.bothSides = flags & 2;
-            const Bytes state = slice(data, m_form.matiLayer, 16);
+            look.decal = m_form.engine != Engine::Zge2 && (flags & kMatiDecal);
+            Bytes state = slice(data, m_form.matiLayer, 16);
             if (state.size() < 16)
                 return look;
-            const bool blends = readU32(state, 0) & 0x20;     // ABE
-            const bool tests = readU32(state, 12) & (1u << 10); // ATE
+            bool blends = readU32(state, 0) & 0x20;       // ABE
+            bool tests = readU32(state, 12) & (1u << 10); // ATE
+            if (m_form.colourKey && tid)
+                texture(*tid);
+            if (tid && m_keyedTextures.count(*tid) && !tests)
+            {
+                // Preserve the rest of the layer; key alpha must pass a cutout test.
+                uint32_t test = (readU32(state, 12) & ~(0x3fffu << 10)) | (1u << 10) | (6u << 11) | (0x40u << 14);
+                for (int i = 0; i < 4; ++i)
+                    state[12 + i] = static_cast<uint8_t>(test >> (8 * i));
+                tests = true;
+            }
+            if (water)
+            {
+                // half blended: ABE, and ALPHA (source - frame) * FIX 0x40 + frame
+                const std::array<uint32_t, 4> words = {
+                    readU32(state, 0) | 0x20u, readU32(state, 4), (readU32(state, 8) & ~(0x3Fu << 25)) | (1u << 27) | (2u << 29),
+                    (readU32(state, 12) & ~0x3FFu) | 1u | (0x40u << 2)};
+                for (size_t i = 0; i < 16; ++i)
+                    state[i] = static_cast<uint8_t>(words[i / 4] >> (8 * (i % 4)));
+                blends = true;
+            }
             if (blends || tests)
                 look.state = state;
             return look;
@@ -411,12 +558,12 @@ namespace zx::app::levels
             return layer;
         }
 
-        int Export::material(std::optional<uint32_t> id, const Tags &tags)
+        int Export::material(std::optional<uint32_t> id, const Tags &tags, const Region &region)
         {
-            const auto key = std::make_pair(id, tags);
+            const auto key = std::make_tuple(id, tags, region);
             if (auto it = m_materials.find(key); it != m_materials.end())
                 return it->second;
-            const std::optional<int> tex = id ? texture(*id) : std::nullopt;
+            const std::optional<int> tex = id ? texture(*id, region) : std::nullopt;
             std::string name = id ? m_library.at(*id).name : std::string("untextured");
             for (const std::string &t : tags)
                 name += "#" + t;
@@ -473,48 +620,138 @@ namespace zx::app::levels
             return tags;
         }
 
-        std::optional<int> Export::meshOf(const std::string &name, const Part &part, const std::optional<Chunk> &table,
-                                          const std::vector<int> &faces, bool withTags, MeshExtras extras)
+        // What the games draw of a part, which is its strip groups and not its
+        // face list (zge_level_gltf.py drawn_faces): the faces a strip draws,
+        // then the strips' triangles with no face of their own, which do not
+        // collide (shadows, decals, halves of signs). A face in no strip is
+        // collision nobody sees. The order is kept: of two faces in one place the
+        // later one shows, and a shadow darkens only what is there already.
+        DrawnFaces drawnFacesOf(const Part &part)
         {
+            using Key = std::pair<std::array<int, 3>, int>; // the corners sorted, the material
+            auto keyOf = [](std::array<int, 3> v, int material)
+            {
+                std::sort(v.begin(), v.end());
+                return Key{v, material};
+            };
+            std::map<Key, size_t> at;
+            std::vector<std::pair<Key, Face>> strips; // in the order the strips first draw them
+            for (const StripGroup &group : part.groups)
+                for (size_t k = 2; k < group.entries.size(); ++k)
+                {
+                    if (group.entries[k] & StripGroup::kNoTriangle)
+                        continue;
+                    int a = group.entries[k - 2] & StripGroup::kVertex, b = group.entries[k - 1] & StripGroup::kVertex;
+                    const int c = group.entries[k] & StripGroup::kVertex;
+                    if (a == b || b == c || a == c)
+                        continue;
+                    const Key key = keyOf({a, b, c}, group.submesh);
+                    if (!at.emplace(key, strips.size()).second)
+                        continue;
+                    if (group.entries[k] & StripGroup::kFlipped)
+                        std::swap(a, b);
+                    strips.emplace_back(key, Face::make(group.submesh, a, b, c, false, false));
+                }
+            DrawnFaces out;
+            out.drawn.resize(part.faces.size());
+            std::vector<std::vector<int>> faced(strips.size());
+            for (size_t f = 0; f < part.faces.size(); ++f)
+            {
+                const auto &v = part.faces[f].vertices;
+                if (const auto it = at.find(keyOf({v[0], v[1], v[2]}, part.faces[f].material())); it != at.end())
+                {
+                    out.drawn[f] = true;
+                    faced[it->second].push_back(static_cast<int>(f));
+                }
+            }
+            for (size_t s = 0; s < strips.size(); ++s)
+            {
+                if (faced[s].empty())
+                {
+                    faced[s].push_back(static_cast<int>(part.faces.size() + out.loose.size()));
+                    out.loose.push_back(strips[s].second);
+                }
+                out.order.insert(out.order.end(), faced[s].begin(), faced[s].end());
+            }
+            return out;
+        }
+
+        std::optional<int> Export::meshOf(const std::string &name, const Part &part, const std::optional<Chunk> &table,
+                                          const std::vector<int> &faces, bool withTags, MeshExtras extras,
+                                          const std::vector<Face> &loose, bool water, bool unseen, bool solid)
+        {
+            const size_t faceCount = part.faces.size();
+            auto faceAt = [&](int f) -> const Face &
+            { return static_cast<size_t>(f) < faceCount ? part.faces[static_cast<size_t>(f)] : loose[static_cast<size_t>(f) - faceCount]; };
             const size_t count = part.positions.size();
-            const std::optional<Bytes> normals = streamBytes(part, StreamKind::Normals, count, 12);
-            const std::optional<Bytes> uvs = streamBytes(part, StreamKind::Uvs, count, 8);
-            const std::optional<Bytes> colours = streamBytes(part, StreamKind::Colours, count, 4);
+            // (unseen: a #hidden mesh, only collision: its faces' kinds, tag
+            // words and sounds, and no texture, UVs, colours or normals, which
+            // nobody sees and which keep its corners apart)
+            const std::optional<Bytes> normals = unseen ? std::nullopt : streamBytes(part, StreamKind::Normals, count, 12);
+            const std::optional<Bytes> uvs = unseen ? std::nullopt : streamBytes(part, StreamKind::Uvs, count, 8);
+            std::optional<Bytes> colours = unseen ? std::nullopt : streamBytes(part, StreamKind::Colours, count, 4);
+            if (water && !unseen) // DM2's water is recoloured at every draw (games/dm2/level/water.cpp waterDrawCheck): that colour, still
+            {
+                colours.emplace();
+                for (size_t v = 0; v < count; ++v)
+                    colours->insert(colours->end(), {uint8_t{0xF0}, uint8_t{0xF0}, uint8_t{0xFF}, uint8_t{0x80}});
+            }
             std::vector<MaterialLayer> layers;
-            std::vector<MaterialLook> looks;
+            std::vector<const Chunk *> matis;
+            std::vector<std::optional<MaterialLook>> looks;
+            std::vector<Region> regions;
             if (table)
                 for (const Chunk &k : table->kids)
                     if (k.tag == tag("MATI"))
                     {
                         layers.push_back(materialLayer(k));
-                        looks.push_back(materialLook(k));
+                        matis.push_back(&k);
+                        looks.emplace_back();
+                        regions.push_back(regionOf(k, layers.back().texture));
                     }
-            std::vector<std::optional<Bytes>> records(part.faces.size());
+            std::vector<std::optional<Bytes>> records(faceCount + loose.size());
             if (withTags && part.faceTags)
                 for (size_t f = 0; f < part.faceTags->indices.size() && f < part.faces.size(); ++f)
                     if (part.faceTags->indices[f] >= 0)
                         records[f] = part.faceTags->records.at(static_cast<size_t>(part.faceTags->indices[f]));
             // faces by material, in the order the materials first appear
             std::vector<std::pair<int, std::vector<int>>> byMaterial;
+            std::map<int, std::array<int, 4>> copies; // a region's material: its texture's sides and its copy's
             for (int f : faces)
             {
-                const Face &face = part.faces[static_cast<size_t>(f)];
+                const Face &face = faceAt(f);
                 const auto &v = face.vertices;
                 if (std::max({v[0], v[1], v[2]}) >= count || v[0] == v[1] || v[1] == v[2] || v[0] == v[2])
                     continue;
                 const size_t m = static_cast<size_t>(face.material());
                 const MaterialLayer layer = m < layers.size() ? layers[m] : MaterialLayer{};
-                Tags tags = withTags ? surfaceTags(records[static_cast<size_t>(f)]) : Tags{};
-                const MaterialLook look = m < looks.size() ? looks[m] : MaterialLook{};
+                // (a solid mesh's decals: drawn over it in the same object, after
+                // it, and not collided with)
+                Tags tags;
+                if (solid && !(face.flags & Face::kCollides))
+                    tags = {"nocollide"};
+                else if (withTags)
+                    tags = surfaceTags(records[static_cast<size_t>(f)]);
+                if (m < looks.size() && !looks[m])
+                    looks[m] = materialLook(*matis[m], layer.texture, water);
+                const MaterialLook look = m < looks.size() ? *looks[m] : MaterialLook{};
                 if (look.bothSides)
                     tags.push_back("2sided");
                 else if (face.flags & Face::kTwoSided)
                     tags.push_back("2sided=collide");
-                if (look.state)
+                if (look.state && !unseen)
                     tags.push_back("layer=" + hexBytes(*look.state));
+                if (look.decal && !unseen)
+                    tags.push_back("decal");
                 if (layer.sound)
                     tags.push_back(*layer.sound);
-                const int mat = material(layer.texture, tags);
+                const Region region = m < regions.size() && !unseen ? regions[m] : std::nullopt;
+                const int mat = material(unseen ? std::nullopt : layer.texture, tags, region);
+                if (region)
+                {
+                    const std::array<int, 2> sides = bmpSides(m_library.at(*layer.texture).levels[0]->data);
+                    copies[mat] = {sides[0], sides[1], (*region)[4], (*region)[5]};
+                }
                 auto it = std::find_if(byMaterial.begin(), byMaterial.end(), [mat](const auto &e) { return e.first == mat; });
                 if (it == byMaterial.end())
                 {
@@ -531,21 +768,35 @@ namespace zx::app::levels
                 std::vector<Vec2> us;
                 std::vector<Colour> cs;
                 std::map<int, int> remap;
+                const auto copy = copies.find(mat);
                 for (int f : fs)
                 {
                     std::array<int, 3> tri{};
                     for (int k = 0; k < 3; ++k)
                     {
-                        const int v = part.faces[static_cast<size_t>(f)].vertices[static_cast<size_t>(k)];
+                        const int v = faceAt(f).vertices[static_cast<size_t>(k)];
                         auto it = remap.find(v);
                         if (it == remap.end())
                         {
                             it = remap.emplace(v, static_cast<int>(p.positions.size())).first;
                             p.positions.push_back(toModel(part.positions[static_cast<size_t>(v)]));
                             if (normals)
-                                ns.push_back(toModel(readFloats<3>(*normals, 12 * static_cast<size_t>(v))));
+                            {
+                                // (to two decimals, half a degree: a level is
+                                // lit by its vertex colours, and the files hold
+                                // each different normal once)
+                                Vec3 n = readFloats<3>(*normals, 12 * static_cast<size_t>(v));
+                                for (double &c : n)
+                                    c = roundTo(c, 2);
+                                ns.push_back(toModel(n));
+                            }
                             if (uvs)
-                                us.push_back(readFloats<2>(*uvs, 8 * static_cast<size_t>(v)));
+                            {
+                                Vec2 uv = readFloats<2>(*uvs, 8 * static_cast<size_t>(v));
+                                if (copy != copies.end())
+                                    uv = {uv[0] * copy->second[0] / copy->second[2], uv[1] * copy->second[1] / copy->second[3]};
+                                us.push_back(uv);
+                            }
                             if (colours)
                             {
                                 Colour c{};
@@ -573,14 +824,14 @@ namespace zx::app::levels
             return m_builder.mesh(name, std::move(prims), std::move(extras));
         }
 
-        void Export::grindEdges(const Part &part, const std::optional<Chunk> &table, const Vec3 &position, const Quat &rotation)
+        void Export::grindEdges(const Part &part, const std::optional<Chunk> &table, const Vec3 &position, const Quat &rotation, bool mirrored)
         {
             if (!part.edgeTags)
                 return;
             std::vector<Vec3> world;
             for (const Vec3 &p : part.positions)
             {
-                const Vec3 turned = quatRotate(rotation, p);
+                const Vec3 turned = quatRotate(rotation, mirrored ? mirror(p) : p);
                 world.push_back(toModel({turned[0] + position[0], turned[1] + position[1], turned[2] + position[2]}));
             }
             std::vector<std::optional<std::string>> sounds;
@@ -652,6 +903,58 @@ namespace zx::app::levels
                 return obj.typeData && obj.typeData->size() >= 4 && readU32(*obj.typeData, 0) == kDynamicsObjectClass &&
                        definitions.count(obj.header.nameHash);
             };
+            // An object that is one of BMX XXX's objectives, or under one: no
+            // goal of the source game runs in a converted map, so nothing
+            // could pick it up or pass it; or a FlockObj, which BMX XXX hides
+            // from the start (zge_level_gltf.py GOAL_TYPES).
+            auto goalObject = [&](const Instance &inst)
+            {
+                static const std::set<uint32_t> types = {nameHash("Pickup"), nameHash("CheckPoint"), nameHash("Attach"), nameHash("HumanAttach"),
+                                                         nameHash("FlockObj")};
+                if (m_form.engine != Engine::Zge4)
+                    return false;
+                const Instance *at = &inst;
+                for (int depth = 0; depth < 17 && at; ++depth)
+                {
+                    if (const auto it = objects.find(at->geometryId); it != objects.end() && it->second->typeData &&
+                                                                      it->second->typeData->size() >= 4 &&
+                                                                      types.count(readU32(*it->second->typeData, 0)))
+                        return true;
+                    const auto parent = at->parent ? byId.find(at->parent) : byId.end();
+                    at = parent == byId.end() ? nullptr : parent->second;
+                }
+                return false;
+            };
+            // An object AI's scripts hide from the start, or under one
+            // (hidden_objects.inc): a converted level runs no scripts.
+            auto hiddenObject = [&](const Instance &inst)
+            {
+                struct Hidden
+                {
+                    uint32_t whole, part; // the object's name hash, and its hidden part's (0: all of it)
+                };
+                static const std::vector<Hidden> hidden = {
+#define HIDDEN_OBJECT(whole, part) {nameHash(whole), part[0] ? nameHash(part) : 0u},
+#include "collection/levels/hidden_objects.inc"
+#undef HIDDEN_OBJECT
+                };
+                if (m_form.engine != Engine::Zge3)
+                    return false;
+                std::vector<uint32_t> names; // its own and what it is under, upwards
+                const Instance *at = &inst;
+                for (int depth = 0; depth < 17 && at; ++depth)
+                {
+                    names.push_back(nameHash(at->name));
+                    const auto parent = at->parent ? byId.find(at->parent) : byId.end();
+                    at = parent == byId.end() ? nullptr : parent->second;
+                }
+                for (const Hidden &h : hidden)
+                    for (size_t k = 0; k < names.size(); ++k)
+                        if ((!h.part || names[k] == h.part) && std::find(names.begin() + static_cast<std::ptrdiff_t>(k), names.end(), h.whole) != names.end())
+                            return true;
+                return false;
+            };
+            std::map<const ObjectPart *, DrawnFaces> strips; // what each drawn part draws
             // The mesh's extras: the stock name hash where the name field cut
             // the name, and a prop's definition with its class data and the
             // instance's tags (those of the instance its mesh is made for).
@@ -678,7 +981,8 @@ namespace zx::app::levels
                 const bool collides = !sky && (inst.flags & Instance::kCollides);
                 if (!shown && !collides)
                     continue;
-                (void)kInstanceMirrored; // placed unmirrored, as the reference does
+                if (goalObject(inst) || hiddenObject(inst))
+                    continue;
                 const ObjectPart *drawn = &obj.parts[0];
                 for (const ObjectPart &p : obj.parts)
                     if (p.lod)
@@ -688,14 +992,25 @@ namespace zx::app::levels
                     }
                 const ObjectPart *hit = collides ? obj.collisionPart() : nullptr;
                 // the world transform: the instance in its parents' space
+                // (a mirrored instance has its matrix's world x negated
+                // (engine/zge/scene/geometry_nodes.cpp): the mesh mirrored in x,
+                // then mirrorTurn of its rotation; what is under it with it)
+                auto turnOf = [](const Instance &i) { return i.flags & kInstanceMirrored ? mirrorTurn(i.rotation) : i.rotation; };
                 Vec3 position = inst.position;
-                Quat rotation = inst.rotation;
+                Quat rotation = turnOf(inst);
+                bool mirrored = inst.flags & kInstanceMirrored;
                 const Instance *parent = inst.parent ? (byId.count(inst.parent) ? byId[inst.parent] : nullptr) : nullptr;
                 for (int depth = 0; depth < 16 && parent; ++depth)
                 {
-                    const Vec3 turned = quatRotate(parent->rotation, position);
+                    if (parent->flags & kInstanceMirrored)
+                    {
+                        position = mirror(position);
+                        rotation = mirrorTurn(rotation);
+                        mirrored = !mirrored;
+                    }
+                    const Vec3 turned = quatRotate(turnOf(*parent), position);
                     position = {turned[0] + parent->position[0], turned[1] + parent->position[1], turned[2] + parent->position[2]};
-                    rotation = quatMultiply(parent->rotation, rotation);
+                    rotation = quatMultiply(turnOf(*parent), rotation);
                     parent = parent->parent ? (byId.count(parent->parent) ? byId[parent->parent] : nullptr) : nullptr;
                 }
                 std::string nodeName = inst.name;
@@ -714,13 +1029,10 @@ namespace zx::app::levels
                     std::vector<int> faces;
                     bool withTags;
                 };
-                auto allFaces = [](const ObjectPart *p)
-                {
-                    std::vector<int> fs(p->part.faces.size());
-                    for (size_t i = 0; i < fs.size(); ++i)
-                        fs[i] = static_cast<int>(i);
-                    return fs;
-                };
+                if (!strips.count(drawn))
+                    strips.emplace(drawn, drawnFacesOf(drawn->part));
+                const DrawnFaces &seen = strips.at(drawn);
+                const std::vector<int> &every = seen.order; // what the part draws
                 auto facesWhere = [](const ObjectPart *p, bool collide)
                 {
                     std::vector<int> fs;
@@ -731,22 +1043,28 @@ namespace zx::app::levels
                 };
                 std::vector<Role> roles;
                 if (isProp(obj) && collides)
-                    roles.push_back({"dynamics", drawn, allFaces(drawn), true}); // its body collides for it in the game
+                    roles.push_back({"dynamics", drawn, every, true}); // its body collides for it in the game
                 else if (sky)
-                    roles.push_back({"sky", drawn, allFaces(drawn), false});
+                    roles.push_back({"sky", drawn, every, false});
                 else if (!hit || hit != drawn)
                 {
                     if (shown)
-                        roles.push_back({"deco", drawn, allFaces(drawn), false});
+                        roles.push_back({"deco", drawn, every, false});
                     if (hit)
                         roles.push_back({"hidden", hit, facesWhere(hit, true), true});
                 }
                 else
                 {
-                    std::vector<int> loose = facesWhere(hit, false);
-                    roles.push_back({shown ? "solid" : "hidden", hit, facesWhere(hit, true), true});
-                    if (!loose.empty() && shown)
-                        roles.push_back({"deco", hit, std::move(loose), false});
+                    std::vector<int> hidden;
+                    bool ground = false;
+                    for (int f : facesWhere(hit, true))
+                        if (shown && seen.drawn[static_cast<size_t>(f)])
+                            ground = true;
+                        else
+                            hidden.push_back(f);
+                    if (shown) // (the decals go with the ground they lie on)
+                        roles.push_back({ground ? "solid" : "deco", hit, every, ground});
+                    roles.push_back({"hidden", hit, std::move(hidden), true});
                 }
                 for (const Role &r : roles)
                 {
@@ -761,7 +1079,11 @@ namespace zx::app::levels
                             meshName = text;
                         }
                         meshes[key] = r.faces.empty() ? std::nullopt
-                                                      : meshOf(meshName, r.part->part, r.part->materials, r.faces, r.withTags, objectExtras(obj, inst));
+                                                      : meshOf(meshName, r.part->part, r.part->materials, r.faces, r.withTags, objectExtras(obj, inst),
+                                                               r.part == drawn ? seen.loose : std::vector<Face>{},
+                                                               m_form.engine == Engine::Zge2 && obj.typeData && obj.typeData->size() >= 4 &&
+                                                                   readU32(*obj.typeData, 0) == nameHash("WaterSurface"),
+                                                               std::string(r.role) == "hidden", std::string(r.role) == "solid");
                     }
                     if (!meshes[key])
                         continue;
@@ -771,10 +1093,10 @@ namespace zx::app::levels
                                                : role == "hidden"   ? "#hidden"
                                                : role == "dynamics" ? "#dynamics"
                                                                     : "";
-                    m_builder.node(nodeName + suffix, meshes[key], toModel(position), quatToModel(rotation));
+                    m_builder.node(nodeName + suffix + (mirrored ? "#mirrored" : ""), meshes[key], toModel(position), quatToModel(rotation));
                 }
                 if (hit)
-                    grindEdges(hit->part, hit->materials, position, rotation);
+                    grindEdges(hit->part, hit->materials, position, rotation, mirrored);
             }
             // the grind edges, a line mesh per word and sound (sorted by both)
             for (const auto &[key, segments] : m_edges)
@@ -834,6 +1156,8 @@ namespace zx::app::levels
                 m_builder.node("Idle" + std::to_string(n + 1) + "#camera#fov=" + std::to_string(fov), std::nullopt, toModel(eye),
                                quatToModel(p.orientation));
             }
+            if (const std::string name = globalsNode(m_form.engine, dat.points); !name.empty())
+                m_builder.node(name, std::nullopt, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0});
             return std::move(m_builder.model());
         }
     }

@@ -42,6 +42,26 @@
 //                 them and the renderer's reasons for not making one.
 //                 ZX_INTERP_FORCE=1: made even where the window would
 //                 show the frame as it is (no cut or stillness test).
+//   --last <n>    (--gpu) the replay ends after frame n
+//   --truth       frame interpolation measured against the game's own
+//                 frames: for every three frames in a row the picture half
+//                 way between the first and the third (as for a game at half
+//                 its frame rate) against the second, the real picture of
+//                 that moment, beside what a display shows without
+//                 interpolation (the first or the third held) and a plain
+//                 blend of the two: "frame <n> truth interp mean= over16=
+//                 | older ... | newer ... | blend ..." (the mean per-channel
+//                 difference and the share of pixels off by more than 16),
+//                 and a summary. With PNGs, <out-prefix>-<n>-truth.png:
+//                 the real frame | the picture between | difference x4 |
+//                 the harsh pixels in white ("harsh=": the share of pixels
+//                 the picture between has farther from the real frame than
+//                 both held frames have, by more than 24) and the stuck ones
+//                 in red, yellow where both ("stuck=": pixels it has as the
+//                 newer frame has them where the real frame differs from
+//                 that one by more than 24: what moved and was not moved).
+//                 ZX_INTERP_HOLD=4 for a game that shows what it drew a
+//                 frame before (DM2).
 #include "gs/gs_frontend.h"
 #if ZX_HAS_GS_GPU
 #include "gs/gs_gpu_backend.h"
@@ -87,6 +107,7 @@ namespace
         std::string tracePath;
         std::string prefix;
         long firstFrame = 0;
+        long lastFrame = -1; // --last (--gpu): the replay ends after this frame
         bool png = true;
         bool hash = false;
         bool pictureHash = false;
@@ -97,6 +118,7 @@ namespace
         uint32_t scale = 1;
         bool compare = false;
         std::vector<float> between; // --between
+        bool truth = false;         // --truth
     };
 
     void writePng(const std::string &path, const std::vector<uint8_t> &rgba, uint32_t width, uint32_t height)
@@ -282,7 +304,7 @@ namespace
         long frame = 0;
         DiffResult total;
         int compared = 0;
-        const bool between = !options.between.empty();
+        const bool between = !options.between.empty() || options.truth;
         if (between)
         {
             zx::gs_interpolate::setEnabled(true);
@@ -290,10 +312,22 @@ namespace
         }
         uint64_t previousMade = 0;
         long matched = 0, mismatched = 0, written = 0, notMade = 0;
+        // --truth: the last three frames' pictures, and the sums of the four comparisons.
+        struct Shown
+        {
+            uint64_t made = 0;
+            long frame = 0;
+            std::vector<uint8_t> pixels;
+            uint32_t w = 0, h = 0;
+        };
+        std::vector<Shown> history;
+        DiffResult truthSum[4];
+        long truthFrames = 0, truthNotMade = 0, truthWorse = 0;
+        double truthHarsh = 0.0, truthStuck = 0.0;
         while (true)
         {
             double ms = 0.0;
-            if (!main.advance(event, &ms))
+            if ((options.lastFrame >= 0 && frame > options.lastFrame) || !main.advance(event, &ms))
                 break;
             if (ref)
                 ref->advance(refEvent);
@@ -414,6 +448,87 @@ namespace
                     }
                     previousMade = made;
                 }
+                if (options.truth && hasScaled)
+                {
+                    history.push_back({main.gs.shownPresentationFrame().frame, frame, scaled, sw, sh});
+                    if (history.size() > 3u)
+                        history.erase(history.begin());
+                    if (history.size() == 3u && history[0].w == sw && history[0].h == sh && history[1].w == sw && history[1].h == sh)
+                    {
+                        GSGpuPicture pic;
+                        const zx::gs_interpolate::Skip why = gpu->PresentBetween(history[0].made, history[2].made, 0.5f, pic);
+                        std::vector<uint8_t> b;
+                        uint32_t bw = 0, bh = 0;
+                        if (why != zx::gs_interpolate::Skip::kCount || !gpu->ReadBetweenPicture(b, bw, bh) || bw != sw || bh != sh)
+                        {
+                            ++truthNotMade;
+                            std::cout << "frame " << history[1].frame << " truth: "
+                                      << (why != zx::gs_interpolate::Skip::kCount ? zx::gs_interpolate::skipName(why) : "no picture")
+                                      << std::endl;
+                        }
+                        else
+                        {
+                            const std::vector<uint8_t> &truth = history[1].pixels;
+                            std::vector<uint8_t> blend(truth.size());
+                            for (size_t i = 0; i < blend.size(); ++i)
+                                blend[i] = static_cast<uint8_t>((static_cast<uint32_t>(history[0].pixels[i]) + history[2].pixels[i] + 1u) / 2u);
+                            std::vector<uint8_t> diff, unused;
+                            const DiffResult d[4] = {comparePictures(truth, b, sw, sh, diff), comparePictures(truth, history[0].pixels, sw, sh, unused),
+                                                     comparePictures(truth, history[2].pixels, sw, sh, unused), comparePictures(truth, blend, sw, sh, unused)};
+                            // Pixels the picture between has farther from the real frame than both held frames have
+                            // (by more than 24 in a channel): what interpolation adds that no frame shows.
+                            // Stuck: pixels the picture between has as the newer frame has them (within 2) where the
+                            // real frame differs from the newer one by more than 24: what moved and was not moved.
+                            std::vector<uint8_t> harsh(truth.size(), 0u);
+                            uint64_t harshPixels = 0, stuckPixels = 0;
+                            for (size_t i = 0; i < static_cast<size_t>(sw) * sh; ++i)
+                            {
+                                int e[3] = {0, 0, 0};
+                                for (int c = 0; c < 3; ++c)
+                                {
+                                    const int t = truth[i * 4 + c];
+                                    e[0] = std::max(e[0], std::abs(t - static_cast<int>(b[i * 4 + c])));
+                                    e[1] = std::max(e[1], std::abs(t - static_cast<int>(history[0].pixels[i * 4 + c])));
+                                    e[2] = std::max(e[2], std::abs(t - static_cast<int>(history[2].pixels[i * 4 + c])));
+                                }
+                                int toNewer = 0;
+                                for (int c = 0; c < 3; ++c)
+                                    toNewer = std::max(toNewer, std::abs(static_cast<int>(b[i * 4 + c]) - static_cast<int>(history[2].pixels[i * 4 + c])));
+                                const bool is = e[0] > std::max(e[1], e[2]) + 24;
+                                const bool stuck = toNewer <= 2 && e[2] > 24;
+                                harshPixels += is ? 1u : 0u;
+                                stuckPixels += stuck ? 1u : 0u;
+                                // (white: harsh; red: stuck; both: yellow)
+                                const uint8_t dim = static_cast<uint8_t>(truth[i * 4 + 1] / 4u);
+                                harsh[i * 4] = is || stuck ? 255u : dim;
+                                harsh[i * 4 + 1] = is ? 255u : stuck ? 0u : dim;
+                                harsh[i * 4 + 2] = is && !stuck ? 255u : is || stuck ? 0u : dim;
+                                harsh[i * 4 + 3] = 255u;
+                            }
+                            const double harshShare = 100.0 * static_cast<double>(harshPixels) / (static_cast<double>(sw) * sh);
+                            const double stuckShare = 100.0 * static_cast<double>(stuckPixels) / (static_cast<double>(sw) * sh);
+                            truthHarsh += harshShare;
+                            truthStuck += stuckShare;
+                            std::printf("frame %ld truth interp mean=%.3f over16=%.3f%% | older mean=%.3f over16=%.3f%% | newer mean=%.3f over16=%.3f%% | blend mean=%.3f over16=%.3f%% | harsh=%.3f%% stuck=%.3f%%\n",
+                                        history[1].frame, d[0].mean, d[0].over16, d[1].mean, d[1].over16, d[2].mean, d[2].over16, d[3].mean, d[3].over16, harshShare, stuckShare);
+                            for (int i = 0; i < 4; ++i)
+                            {
+                                truthSum[i].mean += d[i].mean;
+                                truthSum[i].over16 += d[i].over16;
+                            }
+                            ++truthFrames;
+                            if (d[0].over16 > std::min(d[1].over16, d[2].over16))
+                                ++truthWorse;
+                            if (options.png)
+                            {
+                                uint32_t outW = 0;
+                                std::vector<uint8_t> t = truth;
+                                const std::vector<uint8_t> sbs = sideBySide({&t, &b, &diff, &harsh}, {sw, sw, sw, sw}, {sh, sh, sh, sh}, sh, outW);
+                                writePng(options.prefix + "-" + std::to_string(history[1].frame) + "-truth.png", sbs, outW, sh);
+                            }
+                        }
+                    }
+                }
                 if (std::getenv("ZX_GS_STATS"))
                 {
                     const GSGpuBackend::Stats s = gpu->TakeStats();
@@ -431,6 +546,14 @@ namespace
         if (between)
             std::cout << "between: at 1 " << matched << " match, " << mismatched << " mismatch; " << written
                       << " pictures written; " << notMade << " not made | renderer " << gpu->InterpolationReport() << std::endl;
+        if (options.truth)
+        {
+            const double n = truthFrames ? static_cast<double>(truthFrames) : 1.0;
+            std::printf("truth: %ld frames (%ld not made): interp mean=%.3f over16=%.3f%% | older mean=%.3f over16=%.3f%% | newer mean=%.3f "
+                        "over16=%.3f%% | blend mean=%.3f over16=%.3f%% | harsh=%.4f%% stuck=%.4f%% | interp worse than the nearer held frame in %ld\n",
+                        truthFrames, truthNotMade, truthSum[0].mean / n, truthSum[0].over16 / n, truthSum[1].mean / n, truthSum[1].over16 / n,
+                        truthSum[2].mean / n, truthSum[2].over16 / n, truthSum[3].mean / n, truthSum[3].over16 / n, truthHarsh / n, truthStuck / n, truthWorse);
+        }
         std::cout << frame << " frames" << std::endl;
         return 0;
     }
@@ -583,6 +706,13 @@ int main(int argc, char **argv)
             }
             options.gpu = true;
         }
+        else if (arg == "--last" && i + 1 < argc)
+            options.lastFrame = std::strtol(argv[++i], nullptr, 0);
+        else if (arg == "--truth")
+        {
+            options.truth = true;
+            options.gpu = true;
+        }
         else if (arg.rfind("--", 0) == 0)
         {
             std::cerr << "unknown option " << arg << std::endl;
@@ -595,7 +725,7 @@ int main(int argc, char **argv)
     {
         std::cerr << "usage: " << argv[0]
                   << " <trace.gsr> <out-prefix> [first-frame] [--no-png] [--hash] [--picture-hash] [--dump-vram] [--time] [--repeat n]"
-                  << " [--gpu [--scale n] [--compare] [--between a,b,...]]"
+                  << " [--gpu [--scale n] [--compare] [--between a,b,...] [--truth] [--last n]]"
                   << std::endl;
         return 2;
     }

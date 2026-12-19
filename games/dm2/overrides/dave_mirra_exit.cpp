@@ -48,6 +48,16 @@ namespace dave_mirra::exit_menu
 }
 )ZSC";
 
+    bool patchPauseBack(std::string &text)
+    {
+        zx::zaxis::Span menu = zx::zaxis::findObject(text, "InGameUI/FramePause/Menu");
+        const std::string select = "OnItemSelect\t\"CALL bmxoverlayPauseHandler\"\r\n";
+        return menu.found() &&
+               zx::zaxis::replaceIn(text, menu, select,
+                                    select + std::string(static_cast<size_t>(zx::zaxis::indentAt(text, menu.begin) + 1), '\t') +
+                                        "OnCancel\t\"SET SelectedIndex {0}\\nCALL bmxoverlayPauseHandler\"\r\n");
+    }
+
     bool patchMainMenu(std::string &text)
     {
         std::string edited = text;

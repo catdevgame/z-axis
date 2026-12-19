@@ -8,11 +8,13 @@
 #include "disc/iso9660.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace zx::game_files;
@@ -83,6 +85,57 @@ void register_game_files_tests()
             t.IsTrue(files.exists("assets"), "the directory exists");
             t.IsTrue(files.exists("ASSETS/SCENE.TXT"), "the file exists");
             t.IsFalse(files.exists("ASSETS/NOPE.TXT"), "no such file");
+        });
+
+        tc.Run("a host file's read window: every size and order of reads gives the file's bytes", [](TestCase &t)
+        {
+            TempDir dir;
+            std::string bytes((700u << 10) + 13u, '\0'); // (over two windows of 256 KB, and an odd end)
+            uint32_t state = 1u;
+            for (char &c : bytes)
+            {
+                state = state * 1664525u + 1013904223u;
+                c = static_cast<char>(state >> 24);
+            }
+            put(dir.path / "disc" / "LEVEL.TXR", bytes);
+            GameFileSystem files({dir.path / "disc", nullptr, {}});
+            auto file = files.open("LEVEL.TXR");
+            t.IsTrue(file != nullptr, "opened");
+            if (!file)
+                return;
+            const auto same = [&bytes](GameFile &from, uint64_t offset, size_t size)
+            {
+                std::string got(size, '\0');
+                const size_t want = offset < bytes.size() ? std::min<size_t>(size, bytes.size() - offset) : 0u;
+                return from.read(offset, got.data(), size) == want && got.compare(0, want, bytes, offset, want) == 0;
+            };
+            constexpr size_t kWindow = 256u << 10;
+            t.IsTrue(same(*file, 100, 8) && same(*file, 108, 17464) && same(*file, 100, 8), "small reads on and back");
+            t.IsTrue(same(*file, 100 + kWindow - 4, 8), "across the window's end");
+            t.IsTrue(same(*file, 3, 8), "before the window");
+            t.IsTrue(same(*file, 5, kWindow) && same(*file, 1, kWindow + 70000), "a window's size and over");
+            t.IsTrue(same(*file, 9, 8), "small again after a large one");
+            t.IsTrue(same(*file, bytes.size() - 5, 64) && same(*file, bytes.size(), 1), "at the file's end and past it");
+            bool all = true;
+            for (int i = 0; i < 4000; ++i)
+            {
+                state = state * 1664525u + 1013904223u;
+                const uint64_t offset = (state >> 4) % bytes.size();
+                state = state * 1664525u + 1013904223u;
+                all = same(*file, offset, 1u + (state >> 8) % (i % 8 == 0 ? 400000u : 3000u)) && all;
+            }
+            t.IsTrue(all, "4000 reads anywhere");
+            std::vector<std::thread> threads;
+            std::atomic<int> wrong{0};
+            for (uint64_t from : {uint64_t(0), uint64_t(300000), uint64_t(600000)})
+                threads.emplace_back([&, from]()
+                                     {
+                                         for (uint64_t at = from; at < from + 90000u; at += 64u)
+                                             if (!same(*file, at, 64))
+                                                 ++wrong; });
+            for (std::thread &thread : threads)
+                thread.join();
+            t.Equals(wrong.load(), 0, "three threads on one file");
         });
 
         tc.Run("mods folder wins", [](TestCase &t)

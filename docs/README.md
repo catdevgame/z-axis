@@ -37,6 +37,8 @@ Where to start, by what you want to do.
 - `docs/SPU2.md`: the emulated sound path, the fallback to the native driver.
 - `docs/GPU_BACKEND.md`: the GPU renderer's design. `docs/VU1_AOT.md`: VU1 programs
   compiled ahead of time. `iop/README.md`: the IOP side.
+- `docs/PERFORMANCE.md`: where a frame's time goes, what each Resolution costs and on which hardware it holds 60, how
+  to measure it, the next gains.
 - `tools/README.md`: the tools, by purpose. Each game's tools and workspace: `games/aggressive/README.md` (Aggressive Inline alone
   as an app, its saves and automation), `games/dm2/docs/BRINGUP.md` (DM2 and BMX XXX: build, run, check); the work
   database and the matching of the nine builds: `docs/MATCH3.md`; the recompiler:

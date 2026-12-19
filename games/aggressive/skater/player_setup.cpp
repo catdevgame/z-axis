@@ -5,7 +5,9 @@
 
 #include "moves.h"
 #include "skater.h"
+#include "zge/memory/pool.h"
 #include "zge/memory/regions.h"
+#include "zge/scene/node.h"
 
 #include "aggressive/camera.h"
 #include "aggressive/globals.h"
@@ -37,6 +39,8 @@
 #include "aggressive/pads.h"
 #include "aggressive/fx/library.h"
 #include "aggressive/session.h"
+
+#include "runtime/boot_config.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -300,6 +304,33 @@ namespace aggressive::skater
     // the tricks start again too.
     int32_t findLocator(ee::Ptr<Vec4> position, uint32_t nameHash, ee::Ptr<zge::Matrix> matrix);
 
+    namespace
+    {
+        // The settled start option (ZX_AI_SETTLED_START=1: a map made from
+        // another game's level). An object's bounding sphere is made in its
+        // own space as it loads (updateNodeBounds), the object flagged moved
+        // but not put on the moved list (kNodeNotMoved), and is right once a
+        // draw brings the object up to date: after the skater is placed.
+        // Till then a probe passes over every object whose sphere, left about
+        // the world's origin, is not in its way, and the skater is stood on a
+        // floor further down, if there is one. AI's levels have none under
+        // their starts; BMX XXX's The Cape and Roots Jam have.
+        inline ee::Global<ee::Ptr<zge::Pool>, sym::g_geometryNodePool> g_geometryNodePool;
+
+        void settleLevel()
+        {
+            const char *on = zx::boot::text("ZX_AI_SETTLED_START");
+            if (!on || on[0] != '1')
+                return;
+            for (ee::Ptr<zge::ListNode> link = zge::firstPoolLink(*g_geometryNodePool); link; link = zge::nextPoolLink(link))
+            {
+                const ee::Ptr<zge::Node> node = zge::poolRecordAs<zge::Node>(link);
+                if (!node->parent && (node->flags & zge::kNodeInWorld) && (node->flags & zge::kNodeMoved))
+                    zge::updateMovedNode(node);
+            }
+        }
+    }
+
     void placeSkaterAtLevelStart(ee::Ptr<Player> player, uint32_t locator, uint32_t resetTricks)
     {
         ee::Local<zge::Matrix> placeMatrix;
@@ -347,6 +378,7 @@ namespace aggressive::skater
         {
             if (findLocator(&player->drawnPosition, startName, placeMatrix) != 0)
             {
+                settleLevel();
                 player->position = place;
                 probeGround(player);
                 player->orientation = *placeMatrix;

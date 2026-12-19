@@ -48,7 +48,11 @@ The model (glTF 2.0, as Blender exports it; gltf_model.py reads it):
   A material's tag gives its faces a surface kind: #qp (a quarter pipe, kind 1), #spine (2), #slope=G (a
   slope with gravity G, 3), #wall (a wall ride, 8); #2sided draws and collides both sides, #2sided=collide
   collides both sides and is drawn on one (most stock faces); #layer=<32 hex digits> takes that MATI layer state's
-  blending and alpha, destination-alpha and Z tests (layer_state: a stock material's light shaft or puddle). Its base colour
+  blending and alpha, destination-alpha and Z tests (layer_state: a stock material's light shaft or puddle);
+  #nocollide faces are drawn and not collided with in an object that is (a decal on its ground: a part's blended
+  materials are drawn after its others); #decal is for a material that lies on its own object's faces: the object is drawn
+  with the opaque ones, before what blends (a road with a stain, before the snow on the road). A node tagged #mirrored has
+  its mesh mirrored in x before its turn. Its base colour
   texture (a PNG) is the level texture; without one the base colour is an 8 x 8 texture of its own.
 
   An empty node #spawn (or #spawn=PlayerOne; the name without tags otherwise) is a spawn point with the
@@ -61,7 +65,9 @@ The model (glTF 2.0, as Blender exports it; gltf_model.py reads it):
   "CameraPos" points). Each converter writes them as "CameraPos" points named "idle", numbered from 1 in the
   model's order: BMX XXX looks from them behind its play-again screen, DM2 (with its level camera points option)
   in its level-point camera; AI reads none and keeps them so its map carries them to the other games. A level with
-  no camera gets one where the game reads them (MAKES_CAMERA): behind and above its PlayerOne spawn, looking at it. An empty node #zone is a visibility
+  no camera gets one where the game reads them (MAKES_CAMERA): behind and above its PlayerOne spawn, looking at it. An empty node
+  #globals is the level's clear colour and fog as its own game has them (#clear=R,G,B; #fog=R,G,B#alpha=N#start=M#end=M#far=M,
+  left out where that game draws no fog), in place of those made from the sky. An empty node #zone is a visibility
   zone: its box is the node's position +- its scale (Blender's empty cube of size 1), or its mesh's bounds
   when it has one; #sees=a,b lists the zones visible from it, every other zone is hidden there.
 
@@ -497,10 +503,13 @@ def layer_of(tags):
     return data if len(data) == 16 else None
 
 
-def mati(name, texture_name, two_sided=False, layer=None):
+MATI_DECAL = 0x400   # the MATI's flag that leaves the material out of its object's draw bucket (kMaterialFlagBit39; not ZGE2's)
+
+
+def mati(name, texture_name, two_sided=False, layer=None, decal=False):
     """A MATI record (0xA0 bytes; zge::MatiChunk) with one layer of LOCAL's opaque state showing the texture (with a
     #layer's blending and tests: layer_state)."""
-    flags = 0x2 if two_sided else 0
+    flags = (0x2 if two_sided else 0) | (MATI_DECAL if decal else 0)
     out = struct.pack("<II", flags, L.name_hash(name)) + MATERIAL_COLOURS + struct.pack("<2f", 0.1, 1.0) + b"\0" * 16 + struct.pack("<I", 1)
     out += struct.pack("<4I", *layer_state(OPAQUE_LAYER_STATE, layer)) + struct.pack("<3I", L.name_hash(texture_name), 0, 0)
     return Chunk(b"MATI", out + b"\0" * (28 * 3))
@@ -547,6 +556,11 @@ class Surface:
     base_colour: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
     layer: Optional[bytes] = None   # #layer=<32 hex digits>: a layer state whose blending and tests the material takes
     word: int = 0                   # #tag=W: the faces' tag word (0 none)
+    loose: bool = False             # #nocollide: its faces do not collide in an object that does (decals)
+    decal: bool = False             # #decal: it lies on its own object, which is drawn with the opaque ones (MATI_DECAL)
+
+    def blended(self):
+        return self.layer is not None and bool(self.layer[0] & 0x20)    # (ABE)
 
 
 @dataclass
@@ -631,6 +645,7 @@ class Placement:
     hidden: bool = False      # #hidden: collides but is not drawn (the node's shown bit off)
     sky: bool = False         # #sky: drawn as the sky (the node's sky bit, as a stock panorama_* instance)
     dynamics: bool = False    # #dynamics: a dynamics prop (DynamicsForm's flags and tags)
+    mirrored: bool = False    # #mirrored: its mesh mirrored in x, then turned
 
 
 @dataclass
@@ -691,10 +706,23 @@ class SkyForm:
     fog_end: float
     far_clip: float
     tags: Callable[["Globals"], bytes]   # the Globals point's tag record, as the game's readers take it
+    # The least and the most far clip a level from another game gets with its fog; None: the game draws no fog (DM2).
+    fog_far: Optional[Tuple[float, float]] = None
 
     def globals_for(self, look):
         return Globals(clear=look.zenith, fog=look.horizon, fog_alpha=self.fog_alpha, fog_start=self.fog_start,
                        fog_end=self.fog_end, far_clip=self.far_clip)
+
+    def globals_from(self, source, look):
+        """The Globals of a level that has its own game's (a #globals node): its clear colour, and its fog where both
+        games draw one. No fog otherwise: its colour over the source's sky is a sky the level never had (Airport's
+        tan one came out mauve in AI, grade1 2026-12-19)."""
+        g = self.globals_for(look or SkyLook(zenith=source.clear, horizon=source.clear))
+        g.clear, g.fog_alpha = source.clear, 0
+        if source.fog is not None and self.fog_far is not None:
+            g.fog, g.fog_alpha, g.fog_start, g.fog_end, far = source.fog
+            g.far_clip = max(g.fog_end, min(self.fog_far[1], max(self.fog_far[0], far)))
+        return g
 
 
 def ai_globals_tags(g):
@@ -713,7 +741,7 @@ def ai_globals_tags(g):
 # to 25 (Civic Center's and Movie Lot's 24), at which the sky keeps 45% of its colour (at 96 it kept 2% and was the
 # fog's colour); 240 to 360 m and the far clip 1000 as measured on a converted level.
 AI_SKY = SkyForm(part_flags=PART_FLAGS_SKY, instance_flags=INSTANCE_FLAGS_DECORATION | INSTANCE_FLAG_SKY, fog_alpha=24,
-                 fog_start=240.0, fog_end=360.0, far_clip=1000.0, tags=ai_globals_tags)
+                 fog_start=240.0, fog_end=360.0, far_clip=1000.0, tags=ai_globals_tags, fog_far=(1000.0, 1000.0))
 SKY_RADIUS = 28.0           # Civic Center's panorama ring
 
 
@@ -781,6 +809,29 @@ def look_rotation(d):
     return (cy * sx, sy * cx, -sy * sx, cy * cx)
 
 
+@dataclass
+class SourceGlobals:
+    """A #globals node: the clear colour and the fog (colour, alpha, start, end, far clip) of the game the level is from;
+    fog None: that game draws none."""
+    clear: Tuple[int, int, int]
+    fog: Optional[Tuple[Tuple[int, int, int], int, float, float, float]] = None
+
+    @staticmethod
+    def of_tags(tags):
+        def colour(key):
+            words = tags[key].split(",") if isinstance(tags.get(key), str) else []
+            return tuple(max(0, min(255, int(float(w)))) for w in words) if len(words) == 3 else None
+
+        def number(key):
+            return float(tags[key]) if isinstance(tags.get(key), str) else None
+        fog = (colour("fog"), number("alpha"), number("start"), number("end"), number("far"))
+        if None in fog or fog[1] < 1:
+            fog = None
+        else:
+            fog = (fog[0], min(255, int(fog[1]))) + fog[2:]
+        return SourceGlobals(colour("clear") or (0, 0, 0), fog)
+
+
 class Camera:
     """An idle camera: the eye (the games' axes), the view's rotation (+z forward) and the field of view (degrees)."""
     def __init__(self, position, rotation, fov=CAMERA_FOV):
@@ -794,6 +845,7 @@ class Converter:
     RECORDS = W
     TEXEL_BUDGET_KB = TEXEL_BUDGET_KB
     TEXTURE_SIDE = TEXTURE_SIDE
+    DECALS_FIRST = False    # whether what blends over other objects is placed after the rest (DM2: it has no MATI_DECAL)
     PARTS_IN_VIEW = PARTS_IN_VIEW
     PARTS_IN_VIEW_SOURCE = "the Civic Center's worst zone"
     # The level files' bytes (GEO, INS, DAT, TXR): the game reads them whole into its 32 MB heap, so a level no larger
@@ -829,6 +881,7 @@ class Converter:
         self.zones: List[Zone] = []
         self.names = set()
         self.globals: Optional[Globals] = None   # the level's Globals point (use_sky)
+        self.source_globals: Optional[SourceGlobals] = None   # a #globals node's
 
     def use_sky(self, png_path, radius=None):
         """The level gets the picture as its sky (add_sky's dome) and the Globals point that matches it, in this
@@ -902,7 +955,8 @@ class Converter:
             self.textures[tname] = Texture(tname, 8, 8, [[px] * 8 for _ in range(8)])
         full = self.model.materials[material_index].name if material_index >= 0 else name
         s = Surface(full[:NAME_BYTES], tname, two_sided="2sided" in tags and tags["2sided"] != "collide",
-                    faces_two_sided="2sided" in tags, base_colour=tuple(base), layer=layer_of(tags), word=tag_word(tags))
+                    faces_two_sided="2sided" in tags, base_colour=tuple(base), layer=layer_of(tags), word=tag_word(tags), loose="nocollide" in tags,
+                    decal="decal" in tags)
         for word, kind in SURFACE_KINDS.items():
             if word in tags:
                 s.kind = kind
@@ -941,6 +995,9 @@ class Converter:
                 except (ValueError, OverflowError):
                     fov = CAMERA_FOV
                 self.cameras.append(Camera(to_ai(node.translation), quat_to_ai(node.rotation), max(1, min(179, fov))))
+                continue
+            if "globals" in tags:
+                self.source_globals = SourceGlobals.of_tags(tags)
                 continue
             if mesh is None:
                 continue
@@ -998,7 +1055,7 @@ class Converter:
             self.pieces[key] = pieces
         zone = tags.get("zone") if isinstance(tags.get("zone"), str) else None
         self.placements.append(Placement(name, key, to_ai(node.translation), quat_to_ai(node.rotation), collides, zone,
-                                         hidden="hidden" in tags, sky=sky, dynamics=dynamics))
+                                         hidden="hidden" in tags, sky=sky, dynamics=dynamics, mirrored="mirrored" in tags))
 
     def make_pieces(self, name, mesh, scale, collides, sky=False):
         positions, normals, uvs, colours, faces = [], [], [], [], []
@@ -1098,6 +1155,8 @@ class Converter:
             if look is not None:
                 self.use_sky_look(look)
                 report.say("the model's sky: zenith %s, horizon %s" % (look.zenith, look.horizon))
+            if self.source_globals is not None:
+                self.globals = self.SKY.globals_from(self.source_globals, look)
         fit_textures(list(self.textures.values()), report, side=self.TEXTURE_SIDE, budget_kb=self.TEXEL_BUDGET_KB)
         R = self.RECORDS
         objects, by_key, next_id = [], {}, self.FIRST_OBJECT_ID
@@ -1117,7 +1176,7 @@ class Converter:
         if definitions:
             report.say("%d dynamics props: %s" % (len(definitions), ", ".join(
                 "%s (%08X)" % (o.header.name, o.header.name_hash) for o in objects if o.header.name_hash in definitions and o.type_data[:4] == struct.pack("<I", DYNAMICS_OBJECT))))
-        instances, skies = [], []
+        instances, skies, late = [], [], set()
         for pl in self.placements:
             for piece, obj in by_key[pl.piece_key]:
                 name = short(pl.node_name if piece is by_key[pl.piece_key][0][0] else "%s_%d" % (pl.node_name, by_key[pl.piece_key].index((piece, obj)) + 1), self.names)
@@ -1131,9 +1190,14 @@ class Converter:
                 if pl.dynamics:
                     inst.flags = self.DYNAMICS.instance_flags
                     inst.tags = self.dynamics_instance_tags(piece.dynamics)
+                if pl.mirrored:
+                    inst.set_mirrored(obj)
                 if pl.zone:
                     inst.region = L.name_hash(pl.zone)
                 instances.append(inst)
+                if self.DECALS_FIRST and self.blends_over(piece):
+                    late.add(id(inst))
+        instances.sort(key=lambda i: id(i) in late)
         # A sky sits at the level's centre: the game moves it to the camera each frame (drawSky), so its place
         # only sets its box, and a box away from the level (a dome at the origin of a level built off it)
         # stretches the world box and its grid, and the level's objects stop being drawn.
@@ -1175,13 +1239,22 @@ class Converter:
     def scene_file(self, low, high):
         return zit(self.slot, low, high)
 
+    def surfaces_of(self, piece):
+        """The piece's surfaces in the order its part draws them: as its faces come, the blended ones last, over what
+        they lie on."""
+        return sorted(dict.fromkeys(s for s, _, _, _ in piece.faces), key=lambda s: self.surfaces[s].blended())
+
+    def blends_over(self, piece):
+        """Whether the piece has a material that blends with other objects (one that is no #decal)."""
+        return any(self.surfaces[s].blended() and not self.surfaces[s].decal for s in {f[0] for f in piece.faces})
+
     def geo_object(self, piece, object_id):
         part_id = object_id + 1
-        surfaces = sorted({s for s, _, _, _ in piece.faces})
+        surfaces = self.surfaces_of(piece)
         local = {s: i for i, s in enumerate(surfaces)}
         faces = []
         for s, a, b, c in piece.faces:
-            faces.append(W.Face.make(local[s], a, b, c, collides=piece.collides, two_sided=self.surfaces[s].faces_two_sided or self.surfaces[s].two_sided))
+            faces.append(W.Face.make(local[s], a, b, c, collides=piece.collides and not self.surfaces[s].loose, two_sided=self.surfaces[s].faces_two_sided or self.surfaces[s].two_sided))
         groups = []
         for s in surfaces:
             tris = [(a, b, c) for ss, a, b, c in piece.faces if ss == s]
@@ -1207,7 +1280,8 @@ class Converter:
                                if (self.surfaces[s].kind, self.surfaces[s].word) == (k, word)), default=0.0)
                 records.append(W.FaceTag(word, k, gravity=gravity if k == 3 else 0.0, launch_push=QP_LAUNCH_PUSH if k == 1 else 0.0))
             part.face_tags = W.TagBuffer(records, [kinds.index(k) if k[0] or k[1] else None for k in tags])
-        table = Chunk(b"TMTB", kids=[mati(self.surfaces[s].name, self.surfaces[s].texture, self.surfaces[s].two_sided, self.surfaces[s].layer) for s in surfaces])
+        table = Chunk(b"TMTB", kids=[mati(self.surfaces[s].name, self.surfaces[s].texture, self.surfaces[s].two_sided, self.surfaces[s].layer, self.surfaces[s].decal)
+                                     for s in surfaces])
         lo = tuple(min(p[k] for p in piece.positions) for k in range(3))
         hi = tuple(max(p[k] for p in piece.positions) for k in range(3))
         header = W.GeoHeader(lo, hi, object_id, piece.name, piece.name_hash)
@@ -1230,7 +1304,7 @@ class Converter:
                 continue
             obj = objects[inst.geometry_id]
             part = obj.parts[0][0]
-            world = [tuple(a + b for a, b in zip(L.quat_rotate(inst.rotation, p), inst.position)) for p in part.positions]
+            world = [inst.world(p) for p in part.positions]
             # One record per tagged face edge, as the stock levels have it (HANGER: every TGFE's record count is
             # its tagged edge count): the game's rail search walks an object's records and takes each record's
             # own edge (railFilter, considerEdge: edgeId(record), the element the load writes from the last face
@@ -1238,6 +1312,8 @@ class Converter:
             records, indices = [], [None] * (3 * len(part.faces))
             kinds = Counter()
             for f, face in enumerate(part.faces):
+                if not face.flags & W.Face.COLLIDES:
+                    continue
                 for k in range(3):
                     a, b = world[face.vertices[k]], world[face.vertices[(k + 1) % 3]]
                     mark = next((m for m in index.near(a) if on_segment(a, m) and on_segment(b, m)), None)
@@ -1267,6 +1343,44 @@ class Converter:
         d = (p[0] - eye[0], p[1] - START_CAMERA_LOOK_UP - eye[1], p[2] - eye[2])
         length = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
         return Camera(eye, look_rotation((d[0] / length, d[1] / length, d[2] / length)))
+
+    def floors(self):
+        """The solid faces of the level that face up, in the world, each with its bounds across the ground."""
+        out = []
+        for placement in self.placements:
+            if not placement.collides or placement.sky or placement.dynamics:
+                continue
+            for piece in self.pieces[placement.piece_key]:
+                world = []
+                for v in piece.positions:
+                    r = L.quat_rotate(placement.rotation, W.mirror(v) if placement.mirrored else v)
+                    world.append((r[0] + placement.position[0], r[1] + placement.position[1], r[2] + placement.position[2]))
+                for s, i, j, k in piece.faces:
+                    if self.surfaces[s].loose:
+                        continue
+                    a, b, c = world[i], world[j], world[k]
+                    up = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2])    # (y grows down)
+                    if up > 0 if placement.mirrored else up < 0:
+                        out.append((min(a[0], b[0], c[0]), max(a[0], b[0], c[0]), min(a[2], b[2], c[2]), max(a[2], b[2], c[2]), a, b, c))
+        return out
+
+    @staticmethod
+    def floor_below(floors, p):
+        """The height of the nearest floor under a point (from 0.1 m above it), or None."""
+        best = None
+        for x0, x1, z0, z1, a, b, c in floors:
+            if not (x0 <= p[0] <= x1 and z0 <= p[2] <= z1):
+                continue
+            d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2])
+            u = ((b[2] - c[2]) * (p[0] - c[0]) + (c[0] - b[0]) * (p[2] - c[2])) / d
+            v = ((c[2] - a[2]) * (p[0] - c[0]) + (a[0] - c[0]) * (p[2] - c[2])) / d
+            w = 1.0 - u - v
+            if u < 0 or v < 0 or w < 0:
+                continue
+            y = u * a[1] + v * b[1] + w * c[1]
+            if y >= p[1] - 0.1 and (best is None or y < best):
+                best = y
+        return best
 
     def camera_points(self):
         """The idle cameras as the game's "CameraPos" points named "idle", numbered from 1 (findScenePoint's index;

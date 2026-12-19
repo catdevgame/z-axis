@@ -208,6 +208,11 @@ namespace ps2_host_input
         }
     }
 
+    void BackPresses::add()
+    {
+        m_waiting = std::min(m_waiting + 1, kMostWaiting);
+    }
+
     int hostCodeByName(const std::string &name)
     {
         const std::string key = upper(trim(name));

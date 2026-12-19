@@ -150,9 +150,10 @@ namespace zx::app
         bool recordPlay = false;
         // Practice (collection/practice.h): a restart point and a timer in the games that have one. Off by default.
         bool practice = false;
-        // Custom Freeplay (collection/maps.h): the menu's fourth tile, a player from any game on a custom map from the
-        // Mods folders. Off by default: the menu as it was, and no boot is given a map.
-        bool customFreeplay = false;
+        // Custom Freeplay (collection/maps.h): the menu's fourth tile, a player from any game in any level that fits
+        // it (the games' own levels, converted, and the player's maps). On by default; the tile is there once a game
+        // is set up. Off: the menu without it, and no boot is given a map.
+        bool customFreeplay = true;
         // The collection's menu ([menu], the root file's): the Z-Axis logo at launch (Logo, or Off), the shown game's
         // menu music under it, and whose logo plays next (the games' logos in turn, collection/front_art.h introFor).
         bool introLogo = true;
@@ -272,7 +273,9 @@ namespace zx::app
         std::string customMapSlot;         // the slot this game lends it (the level folder)
         bool customMapSlotNpcs = false;    // it keeps the slot level's own NPCs (map.ini npcs = slot)
         bool customMapConverted = false;   // its files are the memory folder's, converted for this game
+        bool customMapOtherGame = false;   // it was made in another game
         std::string customMapPark;         // DM2's park slot: the saved park's file in the map's folder (map.ini park)
+        int customMapRider = -1;           // the rider the start gives the player (the game's own number); -1: the game's
         // The collection's Mods folder (<support>/Mods, collection/mods.h), "" in the single-game app (whose
         // <support>/Mods is the game's own).
         std::filesystem::path sharedMods;
@@ -294,6 +297,10 @@ namespace zx::app
     // The renderer settings as the GS renderer reads them: ZX_GS_BACKEND,
     // ZX_GS_SCALE, ZX_GS_FULL_HEIGHT.
     std::vector<std::pair<std::string, std::string>> rendererValues(const Settings &settings);
+    // ZX_GS_SCALE for the Resolution and Full Height rows: the resolution itself, but on Android 2x with Full
+    // Height is "2x3", 2 wide by 3 high (elsewhere 2 by 4): a handheld's GPU holds 60 there in all three games
+    // and not at 2 by 4 (docs/PERFORMANCE.md).
+    std::string rendererScale(const Settings &settings, bool android);
 
     // Which part of the settings a settings.ini holds.
     enum class SettingsScope

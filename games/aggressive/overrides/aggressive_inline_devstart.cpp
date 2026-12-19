@@ -37,15 +37,40 @@
 // Free skate levels other than the Tutorial and the Movie Lot need an
 // unlocked card or ZX_DEV_UNLOCK_ALL=1.
 //
-// The four values are the boot's (zx::boot::text: the environment, else
+//   ZX_DEV_START_DIRECT=1     no menu walked (the collection's Custom
+//                               Freeplay): below.
+//
+// The values are the boot's (zx::boot::text: the environment, else
 // what the app gave this boot): the collection's Custom Freeplay starts the
 // game into its map's slot with them (collection/maps.h mapSlots).
+//
+// The direct start. The free skate level select's Cross is two script
+// natives: inlineMenuSync, which copies the menus' choices into the game's
+// words (the game type, the players' skaters, the level), and
+// inlineMenuStartGame, which leaves the front end for the loader
+// (games/aggressive/front_end.cpp). loadLevel reads those words and nothing
+// of the menus, and the levels' locks are the select's own
+// (inlineMenuPopulateLevelData), so with ZX_DEV_START_DIRECT the start
+// writes the words itself and enters inlineMenuStartGame from the front
+// end's own frame update (checkSecondController, replaced: a tail call in
+// its place) as soon as the boot has the main menu up (its save loaded:
+// Start is pressed on the title until then, as above). No main menu item,
+// skater select, name entry or level select is walked, and nothing is
+// opened in the save. There ZX_DEV_START_LEVEL is ESTATE, a free skate
+// entry's number, or a level's folder (MOVIE, CIVIC: the game's own folder
+// table gives its number), and ZX_DEV_START_SKATER the skater's record
+// (1 Chris Edwards, the game's own default, to 12: those every save has
+// open; anything else is 1). Leaving the level (the pause menu's Exit Game
+// or Level Select: inlinePauseExit, inlinePauseExitToLevelSelect) leaves
+// the game for the collection's menu instead of its own front end, when the
+// app has one.
 
 #include "aggressive_inline_devstart.h"
 #include "sym/game_overrides/aggressive_inline_devstart.cpp.h"
 #include "aggressive_inline_estate.h"
 #include "aggressive_inline_saves.h"
 
+#include "overrides/zge_host.h"
 #include "machine.h"
 #include "runtime/boot_config.h"
 #include "runtime/pad.h"
@@ -133,6 +158,18 @@ namespace aggressive_inline::devstart
             size_t routineAt = 0;
             int routineRound = 0;
             PS2Machine *runtime = nullptr;
+            // ZX_DEV_START_DIRECT: the start with no menu walked.
+            bool direct = false;
+            bool loadSeen = false;      // the boot's silent load of the save is over
+            bool directReady = false;   // the main menu is up: the front end's next update starts the level
+            uint64_t readyAt = 0;       // the vsync it came up at
+            bool teardownWaiting = false; // the loader held while the front end's UI goes
+            uint32_t teardownFrames = 0;
+            bool levelStateSeen = false, levelFrameReset = false; // the level's state entered; its frame count started over
+            uint64_t levelStateAt = 0;
+            uint32_t levelFrameThen = 0;
+            PS2Machine::RecompiledFunction frontEndUpdate = nullptr, startGame = nullptr, pauseExit = nullptr,
+                                           pauseLevelSelect = nullptr;
         };
         State &devStart() { return zx::session::state<State>(); }
 
@@ -142,6 +179,8 @@ namespace aggressive_inline::devstart
             std::memcpy(&v, rdram + (address & 0x01FFFFFCu), 4);
             return v;
         }
+
+        uint8_t byteAt(const uint8_t *rdram, uint32_t address) { return rdram[address & 0x01FFFFFFu]; }
 
         void apply()
         {
@@ -314,8 +353,184 @@ namespace aggressive_inline::devstart
             return true;
         }
 
+        // ---- the direct start (ZX_DEV_START_DIRECT) ----------------------------
+
+        constexpr uint32_t kSaveModeSilentLoad = 3u;  // g_gameSaveMode (games/aggressive/game_save.cpp GameSaveMode)
+        constexpr uint8_t kTypeFreeSkate = 2u;        // g_gameTypeByte: gameTypeNames' "Freeskate"
+        constexpr uint32_t kLevelFolderCount = 10u;   // levelFolders' level folders (CIVIC .. LOCAL; the parks after)
+        constexpr uint32_t kTutorialLevel = 7u;
+        constexpr uint32_t kDefaultSkater = 1u;       // "CE", the game's own default (defaultSkater)
+        constexpr uint32_t kOpenSkaters = 12u;        // records 1 .. 12: open in every save
+        // The free skate select's entries' levels, in its order (the Movie
+        // Lot, the Civic Center, Industrial, the Boardwalk, the Cannery, the
+        // Airfield, the Museum).
+        constexpr uint32_t kEntryLevels[] = {5u, 0u, 4u, 1u, 2u, 3u, 6u};
+        constexpr uint32_t kTopStateLoader = sym::topStates + 2u * 0x14u; // state 2, the loader (rows of 0x14 bytes)
+        constexpr uint32_t kZguiDestroyQueue = sym::g_zgui + 0x284u;      // Zgui::destroyQueue (zge/zgui/widget.h)
+        constexpr uint32_t kListCount = 0x08u;                            // zge::List::count
+        constexpr uint32_t kTeardownFramesMax = 600u;
+
+        std::string upperOf(const std::string &text)
+        {
+            std::string upper;
+            for (char c : text)
+                upper += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            return upper;
+        }
+
+        std::string guestText(const uint8_t *rdram, uint32_t address, size_t limit)
+        {
+            std::string text;
+            for (size_t i = 0; i < limit; ++i)
+            {
+                const uint8_t *p = getConstMemPtr(rdram, address + static_cast<uint32_t>(i));
+                if (!p || !*p)
+                    break;
+                text += static_cast<char>(*p);
+            }
+            return text;
+        }
+
+        // The level's number for ZX_DEV_START_LEVEL: ESTATE (the Tutorial's
+        // level, Estate's files: `estate`), a free skate entry's number, or
+        // a level's folder as the game's own table has it. -1: none.
+        int directLevel(const uint8_t *rdram, const std::string &level, bool &estate)
+        {
+            const std::string upper = upperOf(level);
+            estate = upper == "ESTATE";
+            if (estate)
+                return static_cast<int>(kTutorialLevel);
+            if (!upper.empty() && std::isdigit(static_cast<unsigned char>(upper[0])))
+            {
+                const size_t entry = static_cast<size_t>(std::atoi(upper.c_str()));
+                return entry < std::size(kEntryLevels) ? static_cast<int>(kEntryLevels[entry]) : -1;
+            }
+            for (uint32_t index = 0; index < kLevelFolderCount; ++index)
+                if (upperOf(guestText(rdram, word(rdram, sym::levelFolders + index * 4u), 16)) == upper)
+                    return static_cast<int>(index);
+            return -1;
+        }
+
+        // The front end's frame update (checkSecondController), replaced
+        // for the direct start: with the main menu up, the level's words
+        // written and inlineMenuStartGame entered in the update's place (a
+        // tail call, as the level select's script reaches it).
+        void frontEndUpdateHook(uint8_t *rdram, R5900Context *ctx, PS2Machine *runtime)
+        {
+            State &s = devStart();
+            if (!s.directReady)
+            {
+                s.frontEndUpdate(rdram, ctx, runtime);
+                return;
+            }
+            s.directReady = false;
+            bool estate = false;
+            const int level = directLevel(rdram, s.level, estate);
+            if (level < 0)
+            {
+                std::cerr << "[devstart] no level for " << s.level << std::endl;
+                fail("level");
+                s.frontEndUpdate(rdram, ctx, runtime);
+                return;
+            }
+            if (estate)
+            {
+                // As the level select's "Estate" entry: the name asked of
+                // levelFromName, whose Estate hook then serves Estate's
+                // files as the Tutorial's and shows its records.
+                constexpr char kEstate[] = "Estate";
+                const uint32_t stack = (getRegU32(ctx, 29) - 0x200u) & ~0xFu;
+                if (uint8_t *text = getMemPtr(rdram, stack + 0x40u))
+                    std::memcpy(text, kEstate, sizeof(kEstate));
+                uint32_t answer = 0;
+                runtime->callGuestFunction(rdram, ctx, sym::levelFromName, {stack + 0x40u}, stack, &answer);
+                if (answer != kTutorialLevel)
+                    std::cerr << "[devstart] Estate is not offered (levelFromName answered " << answer << "): the Tutorial's own files"
+                              << std::endl;
+            }
+            const uint32_t skater = s.skater >= 1u && s.skater <= kOpenSkaters ? s.skater : kDefaultSkater;
+            if (uint8_t *p = getMemPtr(rdram, sym::g_gameTypeByte))
+                *p = kTypeFreeSkate;
+            if (uint8_t *p = getMemPtr(rdram, sym::g_playerSkaters))
+                p[0] = static_cast<uint8_t>(skater), p[1] = static_cast<uint8_t>(kDefaultSkater);
+            if (uint8_t *p = getMemPtr(rdram, sym::g_levelNumber))
+            {
+                const uint32_t number = static_cast<uint32_t>(level);
+                std::memcpy(p, &number, 4);
+            }
+            if (uint8_t *p = getMemPtr(rdram, sym::g_parkPlayState))
+                std::memset(p, 0, 4);
+            s.teardownWaiting = true;
+            s.teardownFrames = 0;
+            s.crossed = std::chrono::steady_clock::now();
+            std::cout << "[devstart] direct: the main menu up at vsync " << s.readyAt << " after " << s.bootPresses
+                      << " Start press(es); free skate level " << level << " (" << s.level << ") asked with skater " << skater << " ("
+                      << guestText(rdram, sym::skaterNames + skater * 16u, 16) << "): no menu walked" << std::endl;
+            s.startGame(rdram, ctx, runtime);
+        }
+
+        // At VBlank while the direct start waits in the loader: its frame
+        // count held at 0 while zgui still has an ACTION of the front end's
+        // playing or a node queued to go (aggressive_inline_restart.cpp
+        // "the level's UI leaving": the level's UI is read into the same
+        // heap), ten seconds at most.
+        void waitForFrontEndGone(uint8_t *rdram)
+        {
+            State &s = devStart();
+            const uint32_t state = word(rdram, sym::g_topState);
+            if (state != kTopStateLoader)
+            {
+                if (s.teardownFrames != 0 || state == sym::topStates) // (the level's state: the loader is over)
+                    s.teardownWaiting = false;
+                return;
+            }
+            const uint32_t playing = word(rdram, sym::g_playing + kListCount);
+            const uint32_t queued = word(rdram, kZguiDestroyQueue + kListCount);
+            if ((playing != 0u || queued != 0u) && s.teardownFrames < kTeardownFramesMax)
+            {
+                if (uint8_t *p = getMemPtr(rdram, sym::g_frameCountdown))
+                    *p = 0u;
+                ++s.teardownFrames;
+                return;
+            }
+            std::cout << "[devstart] direct: the front end's UI gone after " << s.teardownFrames << " frame(s) in the loader" << std::endl;
+            s.teardownWaiting = false;
+        }
+
+        // The pause menu's Exit Game and Level Select in a level the direct
+        // start made: the game left for the collection's menu (which shows
+        // its map list again), not for the game's own front end. Without a
+        // menu to go to (the single-game app), the game's own.
+        void leaveFor(uint8_t *rdram, R5900Context *ctx, PS2Machine *runtime, PS2Machine::RecompiledFunction original,
+                      const char *item)
+        {
+            if (devStart().step != Step::Placed && devStart().step != Step::Skating)
+            {
+                original(rdram, ctx, runtime);
+                return;
+            }
+            if (!zge_host::inCollection())
+            {
+                original(rdram, ctx, runtime);
+                return;
+            }
+            std::cout << "[devstart] direct: the level left (" << item << "): no front end of the game's" << std::endl;
+            zge_host::exitToCollection("ai", item);
+            ctx->pc = getRegU32(ctx, 31);
+        }
+        void pauseExitHook(uint8_t *rdram, R5900Context *ctx, PS2Machine *runtime)
+        {
+            leaveFor(rdram, ctx, runtime, devStart().pauseExit, "the pause menu's Exit Game");
+        }
+        void pauseLevelSelectHook(uint8_t *rdram, R5900Context *ctx, PS2Machine *runtime)
+        {
+            leaveFor(rdram, ctx, runtime, devStart().pauseLevelSelect, "the pause menu's Level Select");
+        }
+
         void onVsync(uint8_t *rdram, uint64_t now)
         {
+            if (rdram && devStart().teardownWaiting)
+                waitForFrontEndGone(rdram);
             if (devStart().step == Step::Done || !rdram)
                 return;
             if (devStart().pressed && now >= devStart().releaseAt)
@@ -334,19 +549,41 @@ namespace aggressive_inline::devstart
                 // pressed only while no front-end panel is up: with Skip
                 // Intro Movies the main menu is there at once, and a Start
                 // on it would choose Career.
-                if (now < 400u)
+                // The direct start: as soon as the main menu is up with the
+                // boot's silent load of the save done (the game's save mode
+                // says so), not 400 vsyncs in.
+                if (devStart().direct && mode == 1u && word(rdram, kPanel) != 0u && byteAt(rdram, sym::g_gameLoadPending) == 0u &&
+                    word(rdram, sym::g_gameSaveMode) == kSaveModeSilentLoad)
+                    devStart().loadSeen = true;
+                if (now < (devStart().direct ? 120u : 400u) && !devStart().loadSeen)
                     return;
                 if (mode == 1u && word(rdram, kPanel) != 0u)
                 {
+                    if (devStart().direct)
+                    {
+                        if (!devStart().loadSeen && now < 400u)
+                            return; // (the main menu before the save's load is known over: as the menus' start waits)
+                        // No menu walked: the front end's next update starts
+                        // the level (frontEndUpdateHook).
+                        devStart().directReady = true;
+                        devStart().readyAt = now;
+                        devStart().step = Step::Loading;
+                        devStart().crossed = std::chrono::steady_clock::now();
+                        devStart().crossedAt = ~0ull; // (no Cross to press again)
+                        return;
+                    }
                     devStart().waitUntil = now + 90u;
                     devStart().step = Step::MainMenu;
                     std::cout << "[devstart] main menu after " << devStart().bootPresses << " Start press(es)" << std::endl;
                     return;
                 }
-                if (devStart().bootPresses < 12)
+                if (devStart().bootPresses < (devStart().direct ? 60 : 12))
                 {
                     ++devStart().bootPresses;
-                    press(kStart, now, 10, 60);
+                    if (devStart().direct)
+                        press(kStart, now, 4, 16); // (through the intro as fast as its screens take a press)
+                    else
+                        press(kStart, now, 10, 60);
                     return;
                 }
                 fail("no main menu");
@@ -436,7 +673,10 @@ namespace aggressive_inline::devstart
                 devStart().step = Step::Loading;
                 return;
             case Step::Loading:
-                if (mode == 1u && word(rdram, kPanel) == devStart().crossPanel && now > devStart().crossedAt + 300u && devStart().crossTries < 3)
+                if (devStart().directReady)
+                    return; // (the front end's update has not started the level yet)
+                if (!devStart().direct && mode == 1u && word(rdram, kPanel) == devStart().crossPanel &&
+                    now > devStart().crossedAt + 300u && devStart().crossTries < 3)
                 {
                     // Still the front end 5 s on: the Cross was not taken (a
                     // preview starting); again.
@@ -452,11 +692,39 @@ namespace aggressive_inline::devstart
                     press(kCross, now, 6, 40); // a message box
                     return;
                 }
+                // (the direct start: the game's mode is the level's from the
+                // start's own call on, so the level's state is waited for too)
+                if (devStart().direct)
+                {
+                    // No skater select came before this load, so the
+                    // player's place is not the "not placed" mark at its
+                    // start and the level's frame count is the boot's: the
+                    // level's state is waited for, then its frame count
+                    // starting over (or a second of it running on).
+                    State &s = devStart();
+                    if (s.teardownWaiting || word(rdram, sym::g_topState) != sym::topStates)
+                        return;
+                    const uint32_t frame = word(rdram, kLevelFrame);
+                    if (!s.levelStateSeen)
+                    {
+                        s.levelStateSeen = true;
+                        s.levelStateAt = now;
+                        s.levelFrameThen = frame;
+                        std::cout << "[devstart] direct: the level's state at vsync " << now << " (" << now - s.readyAt
+                                  << " after the start was asked)" << std::endl;
+                    }
+                    if (frame < s.levelFrameThen)
+                        s.levelFrameThen = 0u, s.levelFrameReset = true;
+                    if (!(s.levelFrameReset ? frame > 2u : frame > s.levelFrameThen + 60u))
+                        return;
+                }
                 if (mode == 2u && word(rdram, kPlayerY) != kUnplaced && word(rdram, kLevelFrame) > 2u)
                 {
+                    if (devStart().direct)
+                        std::cout << "[devstart] direct: the skater placed at vsync " << now << std::endl;
                     devStart().placed = std::chrono::steady_clock::now();
                     std::cout << "[devstart] placed in level " << (word(rdram, kLevelIndex) & 0xFFu) << " (" << devStart().level
-                              << "): load " << seconds(devStart().crossed) << " s from the level select's Cross" << std::endl;
+                              << "): load " << seconds(devStart().crossed) << (devStart().direct ? " s from the start with no menu" : " s from the level select's Cross") << std::endl;
                     keepRecords(rdram, word(rdram, kLevelIndex) & 0xFFu);
                     devStart().step = devStart().skateRounds > 0 ? Step::Skating : Step::Placed;
                     devStart().skated = devStart().placed;
@@ -513,6 +781,23 @@ namespace aggressive_inline::devstart
         if (const char *quit = zx::boot::text("ZX_DEV_START_QUIT"); quit && *quit)
             devStart().quitAfter = std::atof(quit);
         devStart().runtime = &runtime;
+        if (const char *direct = zx::boot::text("ZX_DEV_START_DIRECT"); direct && direct[0] == '1')
+        {
+            State &s = devStart();
+            s.frontEndUpdate = runtime.lookupFunction(sym::checkSecondController);
+            s.startGame = runtime.lookupFunction(sym::inlineMenuStartGame);
+            s.pauseExit = runtime.lookupFunction(sym::inlinePauseExit);
+            s.pauseLevelSelect = runtime.lookupFunction(sym::inlinePauseExitToLevelSelect);
+            s.direct = s.frontEndUpdate && s.startGame && s.pauseExit && s.pauseLevelSelect &&
+                       runtime.replaceFunction(sym::checkSecondController, &frontEndUpdateHook) &&
+                       runtime.replaceFunction(sym::inlinePauseExit, &pauseExitHook) &&
+                       runtime.replaceFunction(sym::inlinePauseExitToLevelSelect, &pauseLevelSelectHook);
+            if (!s.direct)
+                std::cerr << "[devstart] the direct start's functions are not there: through the menus" << std::endl;
+            // (the skater is a record there, never asked for)
+            if (s.direct && s.askSkater)
+                s.askSkater = false, s.skater = kDefaultSkater;
+        }
         runtime.addVSyncHook([](uint8_t *rdram, uint64_t vsync) { onVsync(rdram, vsync); });
         if (const char *keep = zx::boot::text("ZX_AI_KEEP_LEVEL_RECORDS"); keep && keep[0] == '1')
         {
@@ -521,7 +806,8 @@ namespace aggressive_inline::devstart
             addCareerBodyFilter(&filterCareerBody);
         }
         std::cout << "[devstart] on: free skate level " << devStart().level << ", skater "
-                  << (devStart().askSkater ? std::string("chosen by the player") : std::to_string(devStart().skater)) << std::endl;
+                  << (devStart().askSkater ? std::string("chosen by the player") : std::to_string(devStart().skater))
+                  << (devStart().direct ? ", direct (no menu walked)" : "") << std::endl;
     }
 }
 

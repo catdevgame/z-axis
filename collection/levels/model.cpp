@@ -1,4 +1,6 @@
 // A level as a model (collection/levels/model.h).
+#include "collection/levels/rounding.h"
+
 #include "collection/levels/model.h"
 
 #include "collection/levels/arithmetic.h"

@@ -820,9 +820,9 @@ namespace zx::app
                 << "# Practice: F2 or L3+L2 (practice_point in controls.ini) sets a restart point\n"
                 << "# where you are, the Restart key goes back to it, and each try is timed.\n"
                 << "practice = " << boolText(settings.practice) << "\n"
-                << "# Custom Freeplay: a fourth tile on the menu, a player from any game on a custom\n"
-                << "# map installed in a Mods folder (a mod folder with a map.ini). Off: the menu as\n"
-                << "# it was, and no game is given a map.\n"
+                << "# Custom Freeplay: a fourth tile on the menu, a player from any game in the other\n"
+                << "# games' levels, its own, and the maps installed in a Mods folder. Off: the menu\n"
+                << "# without it, and no game is given a map.\n"
                 << "custom_freeplay = " << boolText(settings.customFreeplay) << "\n";
 
         if (option(GameOption::Tuning) || option(GameOption::CareerScripts) || option(GameOption::DrawDistance))
@@ -1396,10 +1396,22 @@ namespace zx::app
         return gameOk && appOk;
     }
 
+    std::string rendererScale(const Settings &settings, bool android)
+    {
+        if (android && settings.internalResolution == 2 && settings.fullHeight)
+            return "2x3";
+        return std::to_string(settings.internalResolution);
+    }
+
     std::vector<std::pair<std::string, std::string>> rendererValues(const Settings &settings)
     {
+#if defined(__ANDROID__)
+        constexpr bool kAndroid = true;
+#else
+        constexpr bool kAndroid = false;
+#endif
         return {{"ZX_GS_BACKEND", settings.gpuRenderer ? "gpu" : "cpu"},
-                {"ZX_GS_SCALE", std::to_string(settings.internalResolution)},
+                {"ZX_GS_SCALE", rendererScale(settings, kAndroid)},
                 {"ZX_GS_FULL_HEIGHT", settings.fullHeight ? "1" : "0"}};
     }
 
@@ -1644,11 +1656,30 @@ namespace zx::app
             if (const MapSlot *slot = mapSlot(gameId, folders.customMapSlot))
             {
                 config.set("ZX_DEV_START_LEVEL", slot->startLevel);
-                config.set("ZX_DEV_START_SKATER", "ask");
+                // Straight into the level, no menu of the game's walked
+                // (the games' devstart overrides: ZX_DEV_START_DIRECT), with
+                // the rider the map page's row has. DM2's park slot is the
+                // park editor's own load: through its menus, the rider asked.
+                if (slot->park)
+                    config.set("ZX_DEV_START_SKATER", "ask");
+                else
+                {
+                    config.set("ZX_DEV_START_DIRECT", "1");
+                    if (folders.customMapRider >= 0)
+                        config.set("ZX_DEV_START_SKATER", std::to_string(folders.customMapRider));
+                }
                 if (slot->needs[0])
                     config.set(slot->needs, "1");
                 if (slot->keeps[0])
                     config.set(slot->keeps, "1");
+                // Another game's level has floors below its starts' own, and no
+                // zones that keep the parts drawn at once to this game's.
+                if (folders.customMapOtherGame)
+                {
+                    config.set("ZX_MAP_DRAW_ROOM", "1");
+                    if (gameId == "ai")
+                        config.set("ZX_AI_SETTLED_START", "1");
+                }
                 // The slot level's own NPCs, kept outside its folder: only
                 // with a map that keeps them.
                 if (slot->slotNpcs[0])

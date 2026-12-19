@@ -30,8 +30,11 @@ What it checks:
   --apk: signed (v2 or later) by the collection's release key alone (RELEASE_APK_CERT), not debuggable nor profileable,
     minSdk 33, versionName, arm64-v8a only with the runner and the game-code tools' libraries, the game-code tools
     with LLVM's licence, under GitHub's 2 GiB a file, no game code linked into the runner (generated or VU1
-    ahead-of-time names); --test-apk: the test flavour (TEST=1: its own id, the debug key, debuggable), the rest the
-    same. Needs the Android SDK's build-tools (ANDROID_HOME, else Homebrew's android-commandlinetools) and a Java
+    ahead-of-time names), and the runner built by the release's method: its "zx-app-build ..." line (its
+    configuration and how its configure had LTO, the debug panel, the game modules, the flavour and the games' list: ps2/CMakeLists.txt) is what
+    the tree's platform/android/release-build.cmake gives, the file platform/android/build-runner.sh configures the
+    build from (build_method); --test-apk: the test flavour (TEST=1: its own id, the debug key, debuggable), the
+    rest the same. Needs the Android SDK's build-tools (ANDROID_HOME, else Homebrew's android-commandlinetools) and a Java
     (JAVA_HOME, else Homebrew's openjdk@17).
 
 Output: a line per problem, then "release-check: pass <what>" or "release-check: FAIL <what> (N problems)".
@@ -590,6 +593,45 @@ def windows_zip(c, path):
 
 
 # ---- the APK ------------------------------------------------------------------------------------------------
+# The release APK's method (platform/android/release-build.cmake: the cache its configure starts from), as the
+# runner's "zx-app-build" line says it (ps2/CMakeLists.txt _zx_app_build, collection/app.cpp kBuildStamp).
+METHOD_FILE = 'platform/android/release-build.cmake'
+METHOD_SET = re.compile(r'^set\((\w+) "((?:[^"\\]|\\.)*)" CACHE (\w+) "', re.M)
+BUILD_STAMP = re.compile(rb'zx-app-build ([ -~]{1,200})')
+
+
+def build_method(tree):
+    """The "zx-app-build" line's values a runner configured from TREE's release-build.cmake carries, or None when
+    the tree has no such file (a tree from before 1.5.0) or it does not set what the line says."""
+    try:
+        with open(os.path.join(tree, METHOD_FILE), encoding='utf-8') as f:
+            sets = dict((m.group(1), m.group(2)) for m in METHOD_SET.finditer(f.read()))
+    except OSError:
+        return None
+    on = lambda name: 'on' if sets[name].upper() in ('ON', 'TRUE', 'YES', 'Y', '1') else 'off'
+    try:
+        return 'config=%s lto=%s debug-ui=%s game-modules=%s dev-checks=%s games=%s' % (
+            sets['CMAKE_BUILD_TYPE'], on('ZX_ENABLE_LTO'), on('ZX_ENABLE_DEBUG_UI'), sets['ZX_GAME_MODULES'], on('ZX_DEV_CHECKS'),
+            hashlib.sha256(sets['ZX_APP_GAMES'].encode()).hexdigest()[:12])
+    except KeyError:
+        return None
+
+
+def built_by_method(c, data, where):
+    """A runner's bytes held to the tree's method: its one "zx-app-build" line must be build_method's."""
+    want = build_method(c.tree)
+    if want is None:
+        c.problem('the tree has no method for the release APK (%s: what a release is built by)' % METHOD_FILE)
+        return
+    got = sorted(set(m.group(1).decode() for m in BUILD_STAMP.finditer(data)))
+    if not got:
+        c.problem('%s does not say how it was built (no "zx-app-build" line: a runner from before 1.5.0, or not the '
+                  'app): build it with platform/android/build-runner.sh' % where)
+    elif got != [want]:
+        c.problem('%s was built "%s", not by the release\'s method, "%s" (%s: build it with '
+                  'platform/android/build-runner.sh)' % (where, '", "'.join(got), want, METHOD_FILE))
+
+
 def android_tools():
     brew = ''
     if shutil.which('brew'):
@@ -678,6 +720,7 @@ def apk(c, path, test):
             n = len(re.findall(rb'(?:entry|FUN)_[0-9a-f]{8}_0x[0-9a-f]+|VU1AotProgramILm[0-9]', data))
             if n:
                 c.problem('libzx-runner.so links game code (%d generated or VU1 ahead-of-time names)' % n)
+            built_by_method(c, data, 'libzx-runner.so')
 
 
 def main():

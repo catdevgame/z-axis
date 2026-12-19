@@ -3,6 +3,7 @@
 // game and the folders a boot into a map reads.
 #include "collection/maps.h"
 
+#include "collection/disc_check.h"
 #include "collection/levels/export.h"
 #include "collection/mods.h"
 #include "runtime/game_files.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -82,6 +84,14 @@ namespace zx::app
         const std::vector<MapSlot> kMapSlots = {
             {"ai", "TUT", "ASSETS/LEVELS", "ESTATE", "ZX_ESTATE", kAiRecords, "", "ESTATE", Need::Estate},
             {"ai", "MOVIE", "ASSETS/LEVELS", "0", "", kAiRecords, "", "MOVIE"},
+            // AI's other free skate levels (the select's entries 1 .. 6):
+            // started as the game's own, lent to no map.
+            {"ai", "CIVIC", "ASSETS/LEVELS", "1", "", kAiRecords, "", "CIVIC", Need::Nothing, false, false},
+            {"ai", "INDUST", "ASSETS/LEVELS", "2", "", kAiRecords, "", "INDUST", Need::Nothing, false, false},
+            {"ai", "BRDWLK", "ASSETS/LEVELS", "3", "", kAiRecords, "", "BRDWLK", Need::Nothing, false, false},
+            {"ai", "CANNERY", "ASSETS/LEVELS", "4", "", kAiRecords, "", "CANNERY", Need::Nothing, false, false},
+            {"ai", "HANGER", "ASSETS/LEVELS", "5", "", kAiRecords, "", "HANGER", Need::Nothing, false, false},
+            {"ai", "MUSEUM", "ASSETS/LEVELS", "6", "", kAiRecords, "", "MUSEUM", Need::Nothing, false, false},
             {"dm2", "WOODWARD", "ASSETS/LEVELS", "0", kDm2Camera, kDm2Records, "", "WOODWARD"},
             {"dm2", "TRAINYAR", "ASSETS/LEVELS", "1", kDm2Camera, kDm2Records, "", "TRAINYAR"},
             {"dm2", "SWAMPYTR", "ASSETS/LEVELS", "2", kDm2Camera, kDm2Records, "", "SWAMPYTR"},
@@ -110,6 +120,291 @@ namespace zx::app
                 return levels::Engine::Zge4;
             return levels::Engine::Zge3;
         }
+    }
+
+    namespace
+    {
+        // The stock levels, each game's in its level select's order, named
+        // as the select shows them (DM2's are all capitals there). AI's
+        // Tutorial and Zoo are on its PS2 disc though its free skate lists
+        // neither: other games' players get them like the rest.
+        constexpr const char *kStockLevelsFolder = "ASSETS/LEVELS";
+        const std::vector<StockLevel> kStockLevels = {
+            {"ai", "MOVIE", "Movie Lot"},
+            {"ai", "CIVIC", "Civic Center"},
+            {"ai", "INDUST", "Industrial"},
+            {"ai", "BRDWLK", "Boardwalk"},
+            {"ai", "CANNERY", "Cannery"},
+            {"ai", "HANGER", "Airfield"},
+            {"ai", "MUSEUM", "Museum"},
+            {"ai", "TUT", "Tutorial"},
+            {"ai", "ZOO", "Zoo"},
+            {"dm2", "WOODWARD", "Woodward Camp"},
+            {"dm2", "TRAINYAR", "Trainyards"},
+            {"dm2", "SWAMPYTR", "Swamp Trails"},
+            {"dm2", "COMMERCI", "Commercial District"},
+            {"dm2", "GALLOON", "Galloon Water Park"},
+            {"dm2", "CLOVERLE", "Hwy 47 Cloverleaf"},
+            {"dm2", "DEVILSPE", "Devil's Peak"},
+            {"dm2", "AIRPORT", "Airport Garage"},
+            {"bmx", "CHL_MULY", "The Bronx, NYC"},
+            {"bmx", "CHL_DAM", "The Dam"},
+            {"bmx", "CHL_MNCO", "Las Vegas"},
+            {"bmx", "CHL_NASA", "Launch Pad 69"},
+            {"bmx", "CHL_SHEP", "Sheep Hills"},
+            {"bmx", "CHL_SYRA", "Syracuse"},
+            {"bmx", "CMP_RMPG", "Rampage Skatepark"},
+            {"bmx", "CMP_ROOT", "UGP Roots Jam"},
+        };
+
+        // The measured fit table (tools/modding/stock_fit.py measure).
+        struct StockFit
+        {
+            const char *game, *folder, *player;
+            bool fits;
+            size_t bytes;
+            const char *why;
+        };
+#define STOCK_FIT_DIGEST(digest)
+#define STOCK_FIT(game, folder, player, fits, bytes, why) {game, folder, player, fits, bytes, why},
+        const StockFit kStockFit[] = {
+#include "collection/stock_fit.inc"
+        };
+#undef STOCK_FIT_DIGEST
+#undef STOCK_FIT
+#define STOCK_FIT_DIGEST(digest) digest
+#define STOCK_FIT(game, folder, player, fits, bytes, why)
+        constexpr const char *kStockFitDigest =
+#include "collection/stock_fit.inc"
+            ;
+#undef STOCK_FIT_DIGEST
+#undef STOCK_FIT
+
+        // The levels left out of the list by name, whatever the converter
+        // says of them: what the play test found unfit (lane astra1's
+        // grades, 1.5.0 item 20: $ZAXIS_SCRATCH/astra/levels.md), each with
+        // its reason. `player` "": every player, the level's own game's too.
+        // A row comes off this table when its fault is fixed and the level
+        // played again.
+        struct StockLeftOut
+        {
+            const char *game, *folder, *player, *why;
+        };
+        constexpr StockLeftOut kStockLeftOut[] = {
+            // AI's Tutorial: its lessons' objects are its script's, shown a lesson at a time; without them it is an
+            // empty square, with them all (as converted) every lesson stands at once. Out for good (2026-12-18).
+            {"ai", "TUT", "", "the Tutorial is an empty square without its lessons"},
+            // AI's Zoo: the PS2 disc's folder is the level the game never finished (it converts, with no textures:
+            // a grey world); the Zoo the collection plays is made from the Xbox release, and that one is over both
+            // games' budgets (859 parts for DM2's 682 and 10.8 MB for its 10.1; 10.2 MB for BMX XXX's 8.7).
+            {"ai", "ZOO", "dm2", "the disc's Zoo is unfinished (no textures), the finished one over Dave Mirra BMX 2's budget"},
+            {"ai", "ZOO", "bmx", "the disc's Zoo is unfinished (no textures), the finished one over BMX XXX's budget"},
+        };
+
+        // The riders the map page's row offers a game's player: those every
+        // save of the game has open, by the game's own number for each
+        // (AI: the skater's record; DM2 and BMX XXX: the character) and
+        // under the game's own name for each, in the order of its select.
+        const std::vector<FreeplayRider> kAiRiders = {
+            {7, "Jaren Grob"},     {3, "Taig Khris"},        {2, "Shane Yost"},  {4, "Franky Morales"},
+            {11, "Chrissy"},       {5, "Matt Lindenmuth"},   {10, "Sam Fogarty"}, {12, "Jordan"},
+            {6, "Sven Boekhorst"}, {8, "Matt Salerno"},      {9, "Eito Yasutoko"}, {1, "Chris Edwards"},
+        };
+        const std::vector<FreeplayRider> kDm2Riders = {
+            {0, "Dave Mirra"},     {1, "Ryan Nyquist"},  {2, "Troy McMurray"},  {3, "Mike Laird"},  {4, "Tim Mirra"},
+            {5, "Kenan Harkin"},   {6, "Leigh Ramsdell"}, {7, "Joey Garcia"},   {8, "Rick Moliterno"}, {9, "Todd Lyons"},
+            {10, "Luc-E"},         {11, "Scott Wirch"},  {12, "Colin MacKay"},  {13, "Zach Shaw"},
+        };
+        const std::vector<FreeplayRider> kBmxRiders = {
+            {0, "Twan"},   {1, "Mika"},      {2, "Rave"},      {3, "La'Tey"},  {4, "Itchi"},   {5, "Karma"},
+            {6, "Manuel"}, {7, "Hellkitty"}, {8, "Tripledub"}, {9, "Joyride"}, {10, "Skeeter"}, {11, "Nutter"},
+        };
+        const std::vector<FreeplayRider> kNoRiders;
+    }
+
+    const std::vector<FreeplayRider> &freeplayRiders(std::string_view game)
+    {
+        return game == "ai" ? kAiRiders : game == "dm2" ? kDm2Riders : game == "bmx" ? kBmxRiders : kNoRiders;
+    }
+
+    int freeplayDefaultRider(std::string_view game)
+    {
+        // The game's own first choice: AI's "CE", the first character of the other two.
+        return game == "ai" ? 1 : 0;
+    }
+
+    const char *freeplayRiderWord(std::string_view game)
+    {
+        return game == "ai" ? "Skater" : "Rider";
+    }
+
+    namespace
+    {
+        std::string trimmedText(const std::string &text)
+        {
+            const size_t first = text.find_first_not_of(" \t\r");
+            const size_t last = text.find_last_not_of(" \t\r");
+            return first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
+        }
+
+        // The picks file's value for `key` ("" none): its last "key = value" line.
+        std::string freeplayPick(const std::filesystem::path &file, const std::string &key)
+        {
+            std::string value;
+            std::ifstream in(file);
+            std::string line;
+            while (std::getline(in, line))
+                if (const size_t equals = line.find('='); equals != std::string::npos && trimmedText(line.substr(0, equals)) == key)
+                    value = trimmedText(line.substr(equals + 1));
+            return value;
+        }
+
+        // The key's line written (the other lines as they were). False: not written.
+        bool setFreeplayPick(const std::filesystem::path &file, const std::string &key, const std::string &value)
+        {
+            std::vector<std::string> lines;
+            {
+                std::ifstream in(file);
+                std::string line;
+                while (std::getline(in, line))
+                {
+                    const size_t equals = line.find('=');
+                    if (equals != std::string::npos && trimmedText(line.substr(0, equals)) == key)
+                        continue;
+                    if (!trimmedText(line).empty())
+                        lines.push_back(trimmedText(line));
+                }
+            }
+            lines.push_back(key + " = " + value);
+            std::error_code ec;
+            std::filesystem::create_directories(file.parent_path(), ec);
+            const std::filesystem::path partial = file.parent_path() / (file.filename().string() + ".part");
+            {
+                std::ofstream out(partial, std::ios::trunc);
+                for (const std::string &line : lines)
+                    out << line << "\n";
+                out.flush();
+                if (!out)
+                    return false;
+            }
+            std::filesystem::rename(partial, file, ec);
+            return !ec;
+        }
+
+        constexpr const char *kTileDefaultKey = "tile.on_by_default";
+    }
+
+    int freeplayRider(const std::filesystem::path &file, std::string_view game)
+    {
+        const std::string value = freeplayPick(file, std::string(game) + ".rider");
+        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos || value.size() > 3)
+            return freeplayDefaultRider(game);
+        const int number = std::atoi(value.c_str());
+        for (const FreeplayRider &each : freeplayRiders(game))
+            if (each.number == number)
+                return number;
+        return freeplayDefaultRider(game);
+    }
+
+    bool setFreeplayRider(const std::filesystem::path &file, std::string_view game, int rider)
+    {
+        return setFreeplayPick(file, std::string(game) + ".rider", std::to_string(rider));
+    }
+
+    bool freeplayTileDefaultApplied(const std::filesystem::path &file)
+    {
+        return freeplayPick(file, kTileDefaultKey) == "applied";
+    }
+
+    bool markFreeplayTileDefaultApplied(const std::filesystem::path &file)
+    {
+        return setFreeplayPick(file, kTileDefaultKey, "applied");
+    }
+
+    const std::vector<StockLevel> &stockLevels() { return kStockLevels; }
+
+    const char *stockFitDigest() { return kStockFitDigest; }
+
+    size_t stockFitPairs() { return std::size(kStockFit); }
+
+    std::string levelSourcesDigest(const std::filesystem::path &levelsDir)
+    {
+        std::vector<std::filesystem::path> files;
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(levelsDir, ec), last; !ec && it != last; it.increment(ec))
+            if (it->is_regular_file(ec))
+                files.push_back(it->path());
+        std::sort(files.begin(), files.end(),
+                  [](const std::filesystem::path &a, const std::filesystem::path &b) { return a.filename().string() < b.filename().string(); });
+        Sha256 hash;
+        for (const std::filesystem::path &file : files)
+        {
+            std::ifstream in(file, std::ios::binary);
+            std::string bytes = file.filename().string();
+            bytes.push_back('\0');
+            for (std::istreambuf_iterator<char> it(in), end; it != end; ++it)
+                if (*it != '\r')
+                    bytes.push_back(*it);
+            hash.update(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+        }
+        return hash.finishHex();
+    }
+
+    StockListing stockListing(const StockLevel &level, std::string_view player)
+    {
+        StockListing listing;
+        for (const StockLeftOut &out : kStockLeftOut)
+            if (std::string_view(out.game) == level.game && std::string_view(out.folder) == level.folder &&
+                (!out.player[0] || player == out.player))
+            {
+                listing.why = out.why;
+                return listing;
+            }
+        if (player == level.game)
+        {
+            // As the disc has it: when the game's own free play starts it.
+            const MapSlot *own = mapSlot(level.game, level.folder);
+            listing.listed = own && !own->park;
+            if (!listing.listed)
+                listing.why = "its own game's free play does not start it";
+            return listing;
+        }
+        for (const StockFit &fit : kStockFit)
+            if (std::string_view(fit.game) == level.game && std::string_view(fit.folder) == level.folder && player == fit.player)
+            {
+                listing.listed = fit.fits;
+                listing.why = fit.fits ? "" : fit.why;
+                return listing;
+            }
+        listing.why = "not measured";
+        return listing;
+    }
+
+    std::vector<CustomMap> listStockMaps(const std::map<std::string, std::filesystem::path> &discs)
+    {
+        std::vector<CustomMap> maps;
+        for (const StockLevel &level : kStockLevels)
+        {
+            const auto disc = discs.find(level.game);
+            if (disc == discs.end() || disc->second.empty())
+                continue;
+            // (any case, as the game's file system reads the disc's folder)
+            zx::game_files::GameFileRoots roots;
+            roots.mods = {disc->second};
+            zx::game_files::GameFileSystem folder(std::move(roots));
+            if (!folder.exists(std::string(kStockLevelsFolder) + "/" + level.folder + "/" + level.folder + ".GEO"))
+                continue;
+            CustomMap map;
+            map.name = level.name;
+            map.game = level.game;
+            map.slot = level.folder;
+            map.folder = disc->second;
+            map.folderName = level.folder;
+            map.where = std::string(level.game) + "/" + level.folder;
+            map.stock = true;
+            maps.push_back(std::move(map));
+        }
+        return maps;
     }
 
     bool parseMapDescription(std::string_view text, CustomMap &out, std::string *error, std::string_view game)
@@ -278,27 +573,32 @@ namespace zx::app
     const MapSlot *mapSlotFor(const CustomMap &map, std::string_view player, const SlotStartable &startable)
     {
         const auto starts = [&startable](const MapSlot *slot) { return slot && (!startable || startable(*slot)); };
+        const auto firstLent = [&]() -> const MapSlot *
+        {
+            for (const MapSlot *slot : mapSlotsOf(player))
+                if (!slot->park && slot->lent && starts(slot))
+                    return slot;
+            return nullptr;
+        };
         const MapSlot *own = mapSlot(map.game, map.slot);
-        if (!own)
+        if (map.stock)
+        {
+            // A stock level: its own game's player starts the level itself;
+            // another game's gets it converted into that game's first slot.
+            if (map.game == player)
+                return own && !own->park && starts(own) ? own : nullptr;
+            return firstLent();
+        }
+        if (!own || !own->lent)
             return nullptr;
         if (own->park)
             return map.game == player && starts(own) ? own : nullptr; // a park is built by DM2's own park code
         if (map.game == player)
-        {
-            if (starts(own))
-                return own;
-            for (const MapSlot *slot : mapSlotsOf(player))
-                if (!slot->park && starts(slot))
-                    return slot; // its own game's other slot, the map converted with its goals
-            return nullptr;
-        }
+            return starts(own) ? own : firstLent(); // (its own game's other slot: the map converted with its goals)
         if (const auto named = map.targets.find(std::string(player)); named != map.targets.end())
-            if (const MapSlot *slot = mapSlot(player, named->second); slot && !slot->park && starts(slot))
+            if (const MapSlot *slot = mapSlot(player, named->second); slot && !slot->park && slot->lent && starts(slot))
                 return slot;
-        for (const MapSlot *slot : mapSlotsOf(player))
-            if (!slot->park && starts(slot))
-                return slot;
-        return nullptr;
+        return firstLent();
     }
 
     bool mapPlayableIn(const CustomMap &map, std::string_view player, const SlotStartable &startable)
@@ -307,6 +607,8 @@ namespace zx::app
     }
 
     bool mapNeedsConversion(const CustomMap &map, const MapSlot &slot) { return &slot != mapSlot(map.game, map.slot); }
+
+    bool mapReadsFolder(const CustomMap &map, const MapSlot &slot) { return !map.stock && !mapNeedsConversion(map, slot); }
 
     namespace
     {
@@ -348,17 +650,19 @@ namespace zx::app
     levels::LevelFiles readMapLevelFiles(const CustomMap &map)
     {
         const MapSlot *own = mapSlot(map.game, map.slot);
-        if (!own || own->park)
+        if (!map.stock && (!own || own->park))
             throw levels::LevelError("the map's files are in no level slot of " + map.game);
         // The map's level files where its own game's slot has them (any
-        // case; the folder read as a mod's, so a zip is read in place).
+        // case; the folder read as a mod's, so a zip is read in place); a
+        // stock level's where its disc has them.
         zx::game_files::GameFileRoots roots;
         roots.mods = {map.folder};
         zx::game_files::GameFileSystem folder(std::move(roots));
         levels::LevelFiles files;
+        const std::string levelFolder = (map.stock ? std::string(kStockLevelsFolder) : std::string(own->folder)) + "/" + map.slot + "/" + map.slot + ".";
         for (const char *ext : {"GEO", "INS", "DAT", "TXR"})
         {
-            const std::string path = std::string(own->folder) + "/" + own->slot + "/" + own->slot + "." + ext;
+            const std::string path = levelFolder + ext;
             std::shared_ptr<zx::game_files::GameFile> file = folder.open(path);
             if (!file || !zx::game_files::readAll(*file, files[ext]))
                 throw levels::LevelError("the map has no " + path);
@@ -372,7 +676,7 @@ namespace zx::app
         const levels::LevelFiles files = readMapLevelFiles(map);
         const levels::Model model = levels::exportLevel(engineOf(map.game), files);
         levels::Converted converted = levels::convertModel(model, engineOf(target.game), target.slot);
-        if (map.game == target.game)
+        if (map.game == target.game && !map.stock)
             keepGoalFiles(map, target, converted);
         ConvertedMap out;
         out.slot = &target;

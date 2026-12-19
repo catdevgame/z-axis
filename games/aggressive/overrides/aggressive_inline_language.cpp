@@ -324,6 +324,8 @@ namespace aggressive_inline::language
              "CPU am genauesten, GPU schärfer.", "CPU más fiel, GPU más nítido."},
             {"640x448 times this.", "640x448 multiplié par ceci.",
              "640x448 mal diesen Wert.", "640x448 por este valor."},
+            {"About 640x448 times this.", "Environ 640x448 multiplié par ceci.",
+             "Etwa 640x448 mal diesen Wert.", "Unos 640x448 por este valor."},
             {"A sharper picture.", "Une image plus nette.",
              "Ein schärferes Bild.", "Una imagen más nítida."},
             {"16:9 in levels, 4:3 menus and movies.", "16:9 dans les niveaux, menus et vidéos en 4:3.",

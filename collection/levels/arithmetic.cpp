@@ -1,4 +1,6 @@
 // The Python reference's arithmetic (collection/levels/arithmetic.h).
+#include "collection/levels/rounding.h"
+
 #include "collection/levels/arithmetic.h"
 
 #include <cfloat>

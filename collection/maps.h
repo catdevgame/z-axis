@@ -50,6 +50,20 @@
 // No boot but the map's own Custom Freeplay boot reads a map: a map in the
 // Mods folder is no mod a game reads, nor is a folder with a map.ini in a
 // game's own Mods folder (collection/mods.h).
+//
+// The stock levels. Every level on a set-up game's PS2 disc is a map too,
+// with no folder made by anyone (stockLevels, listStockMaps): its files are
+// the disc's, read in place (<support>/games/<id>/disc/ASSETS/LEVELS/<L>),
+// its name the one its game's level select shows. Its own game's player
+// starts the level as the disc has it; another game's player gets it
+// converted at the boot as any map. Whether a level converts for a game is
+// not found by converting every one at every start: stock_fit.inc is the
+// measured table (tools/modding/stock_fit.py, with the digest of the
+// converter's sources it was measured with; a unit test fails when they
+// have changed since). A level that does not fit a player's game is not
+// listed for it, nor is one the table of levels left out names
+// (kStockLeftOut in maps.cpp: a pair the play test found unfit, by name,
+// with its reason).
 
 #include "collection/levels/convert.h"
 #include "collection/levels/export.h"
@@ -70,6 +84,9 @@ namespace zx::app
     constexpr const char *kMapDescriptionFile = "map.ini";
     // The collection's maps folder, in its support folder.
     constexpr const char *kMapsFolder = "Maps";
+    // The app's file of Custom Freeplay's last picks, in its support folder
+    // (freeplayRider below): the rider each player type starts as.
+    constexpr const char *kFreeplayPicksFile = "custom_freeplay.ini";
     // The memory folder a boot into a converted map reads.
     constexpr const char *kConvertedMapFolder = "custom-map";
 
@@ -87,6 +104,9 @@ namespace zx::app
         std::filesystem::path folder; // the map's folder (or zip)
         std::string folderName;       // its name in the folder it is in (a zip's with .zip)
         std::string where;            // where it is, as the menu says it: "Mods/park", "Maps/park"
+        // A stock level (listStockMaps): `folder` is its game's disc folder,
+        // `slot` its level folder there (a slot or not), `where` "<game>/<slot>".
+        bool stock = false;
 
         std::filesystem::path previewFile() const { return preview.empty() ? std::filesystem::path() : folder / preview; }
         // The preview's bytes (from the folder or the zip): false for none.
@@ -114,6 +134,38 @@ namespace zx::app
     // maps folder's (`mapsRoot`).
     std::vector<CustomMap> listAllMaps(const std::vector<Mod> &sharedMods, const std::filesystem::path &mapsRoot,
                                        const std::vector<CustomMap> &gameMaps = {});
+
+    // A stock level: one of a game's own, on its PS2 disc.
+    struct StockLevel
+    {
+        const char *game;   // collection id
+        const char *folder; // its level folder (ASSETS/LEVELS/<folder>), upper case
+        const char *name;   // as its game's level select shows it
+    };
+    // Every game's stock levels, each game's in its level select's order.
+    const std::vector<StockLevel> &stockLevels();
+    // Whether a stock level is listed for `player`'s game, and why not.
+    struct StockListing
+    {
+        bool listed = false;
+        std::string why; // not listed: the converter's reason (the fit table's), or the left-out table's
+    };
+    // Its own game's player: listed when the game's free play starts the
+    // level (a row of mapSlots). Another game's: when the fit table says it
+    // converts and the left-out table does not name the pair.
+    StockListing stockListing(const StockLevel &level, std::string_view player);
+    // The digest of the converter's sources the fit table was measured with
+    // (stock_fit.inc), and the digest of the sources in `levelsDir`
+    // (collection/levels: its files in name order, each its name, a zero
+    // byte and its bytes without carriage returns; SHA-256, lower-case hex).
+    const char *stockFitDigest();
+    std::string levelSourcesDigest(const std::filesystem::path &levelsDir);
+    // How many pairs the fit table has (a level and another game's player).
+    size_t stockFitPairs();
+    // The stock levels as maps, for the games set up (`discs`: a game's
+    // disc folder by its id; a game without one has none): each level whose
+    // GEO is in the folder, named as its game shows it.
+    std::vector<CustomMap> listStockMaps(const std::map<std::string, std::filesystem::path> &discs);
 
     // A level slot a game lends custom maps in free play, and how the game
     // is started into it. A slot is a level folder's name: the map's files
@@ -145,6 +197,10 @@ namespace zx::app
         // boot's ZX_DM2_PARK_FILE) built by the game over its theme, not
         // level files: never converted, played in DM2 only.
         bool park = false;
+        // Lent to maps (their files go there). False: a level the game's
+        // free play starts as its own alone (a stock level for its own
+        // game's player): no map's files go there, converted or named.
+        bool lent = true;
     };
     // Every slot lent, each game's in its order: the first a setup can start
     // is the one a converted map goes to unless the map names another.
@@ -174,6 +230,10 @@ namespace zx::app
     // Whether a boot into `slot` (mapSlotFor's) reads the map converted
     // (in memory) rather than its folder: any slot but its own.
     bool mapNeedsConversion(const CustomMap &map, const MapSlot &slot);
+    // Whether that boot reads the map's folder as its last mod: a map in
+    // its own slot (a stock level's folder is its game's disc: the level is
+    // the boot's own already).
+    bool mapReadsFolder(const CustomMap &map, const MapSlot &slot);
     // A map made into another game's files, for its boot.
     struct ConvertedMap
     {
@@ -194,6 +254,41 @@ namespace zx::app
     // libraries), where the converter writes empty ones. Throws
     // levels::LevelError (why: over a budget, a file missing).
     ConvertedMap convertMap(const CustomMap &map, const MapSlot &target);
+
+    // The rider a Custom Freeplay start gives the player (the start is
+    // straight into the level: no rider select of the game's is shown). The
+    // map page has a row to choose it, per player type; the choice is kept
+    // in a file of the app's (`file`: <support>/custom_freeplay.ini, a line
+    // "<game>.rider = <number>" a game), as the last pick.
+    struct FreeplayRider
+    {
+        int number;       // the game's own: AI's skater record, DM2's and BMX XXX's character
+        const char *name; // as the game's own table names it
+    };
+    // The riders the row offers `game`'s player, in the order of the game's
+    // own select: those every save of the game has open (the ones a save
+    // opens later are not read here).
+    const std::vector<FreeplayRider> &freeplayRiders(std::string_view game);
+    // The game's own first choice (AI's Chris Edwards, Dave Mirra, Twan).
+    int freeplayDefaultRider(std::string_view game);
+    // The row's label: "Skater" (AI), "Rider".
+    const char *freeplayRiderWord(std::string_view game);
+    // The last pick for `game` in `file`, the game's default when the file
+    // has none (or one the row does not offer).
+    int freeplayRider(const std::filesystem::path &file, std::string_view game);
+    // The pick kept (the other games' lines as they were). False: not written.
+    bool setFreeplayRider(const std::filesystem::path &file, std::string_view game, int rider);
+
+    // The tile's default became on with 1.5.0, and settings.ini cannot tell
+    // a "custom_freeplay = false" the player set from the old default the
+    // app wrote (every key is written at every save). So once, at the first
+    // start of a version with the new default, an off read from an existing
+    // settings.ini is turned on, and the picks file marked
+    // ("tile.on_by_default = applied"): from then on the setting is the
+    // player's, and one turned off stays off. Whether the mark is there,
+    // and setting it (false: not written).
+    bool freeplayTileDefaultApplied(const std::filesystem::path &file);
+    bool markFreeplayTileDefaultApplied(const std::filesystem::path &file);
 
     // The folders a boot into `map` reads, lowest first: the Mods folder,
     // the mods the game reads (`mods`, modsForGame's: no maps among them),

@@ -27,10 +27,19 @@ namespace zx::game_files
             return out;
         }
 
+        // A file of the host's, read through a window: a small read takes the
+        // kWindowBytes from its offset on in one go, and the reads after it
+        // are served from there. The games read a level in thousands of small
+        // pieces (8 bytes, then a texture's 17 KB), and behind a busy hard
+        // disk each one that reached it waited its turn: 23 s for a level
+        // that loads in 4 (docs/PERFORMANCE.md).
         class HostFile final : public GameFile
         {
         public:
-            HostFile(std::FILE *stream, uint64_t size) : m_stream(stream), m_size(size) {}
+            HostFile(std::FILE *stream, uint64_t size) : m_stream(stream), m_size(size)
+            {
+                std::setvbuf(m_stream, nullptr, _IONBF, 0); // (the window is the buffer)
+            }
             ~HostFile() override
             {
                 if (m_stream)
@@ -43,6 +52,25 @@ namespace zx::game_files
                     return 0u;
                 size = static_cast<size_t>(std::min<uint64_t>(size, m_size - offset));
                 std::lock_guard<std::mutex> lock(m_mutex); // (one stream, read from more than one thread)
+                ps2BeforeHostWrite(destination, size);
+                if (size >= kWindowBytes)
+                    return readStream(offset, destination, size);
+                if (offset < m_windowStart || offset + size > m_windowStart + m_window.size())
+                {
+                    m_window.resize(static_cast<size_t>(std::min<uint64_t>(kWindowBytes, m_size - offset)));
+                    m_windowStart = offset;
+                    m_window.resize(readStream(offset, m_window.data(), m_window.size()));
+                }
+                size = std::min(size, m_window.size());
+                std::memcpy(destination, m_window.data() + (offset - m_windowStart), size);
+                return size;
+            }
+
+        private:
+            static constexpr size_t kWindowBytes = 256u << 10;
+
+            size_t readStream(uint64_t offset, void *destination, size_t size)
+            {
                 if (offset != m_position)
                 {
 #if defined(_WIN32)
@@ -55,17 +83,17 @@ namespace zx::game_files
                         return 0u;
                     }
                 }
-                ps2BeforeHostWrite(destination, size);
                 const size_t got = std::fread(destination, 1u, size, m_stream);
                 m_position = offset + got;
                 return got;
             }
 
-        private:
             std::mutex m_mutex;
             std::FILE *m_stream = nullptr;
             uint64_t m_size = 0u;
             uint64_t m_position = 0u;
+            std::vector<uint8_t> m_window; // the file's bytes from m_windowStart on
+            uint64_t m_windowStart = 0u;
         };
 
         class ImageFile final : public GameFile

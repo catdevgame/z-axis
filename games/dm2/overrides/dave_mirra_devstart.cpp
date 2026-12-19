@@ -43,12 +43,35 @@
 // same). ZX_DEV_UNLOCK_ALL=1 opens every level for good
 // (dave_mirra_devlevels.cpp).
 //
+//   ZX_DEV_START_DIRECT=1         no menu walked (the collection's Custom
+//                                   Freeplay): below.
+//
 // The values are the boot's (zx::boot::text: the environment, else what
 // the app gave this boot: collection/maps.h mapSlots).
+//
+// The direct start. The level select's Cross ends in the UI script's
+// "Call BmxStartGame": bmxStartGame (games/dm2/menu/front_end.cpp) takes the
+// menus' words (the ride type, the rider count, each player's rider, bike
+// and outfit, the level select's value) into the session and asks for the
+// level state. Nothing after it reads a menu, and a level's lock is the
+// select's own (bmxSetupLevelStats), so with ZX_DEV_START_DIRECT the start
+// writes those words itself and calls bmxStartGame from the front end's
+// first frame (frontEndFrame, replaced): the front end is entered once (the
+// intro's card check and auto load have run, so the save is the player's)
+// and left on its first frame, with no screen of it walked and nothing
+// opened in the save. There ZX_DEV_START_SKATER is the rider's character
+// (0 Dave Mirra .. 13 Zach Shaw, those every save has open; another only
+// when the save has it open; else the save's last rider, else Dave Mirra);
+// the bike and the outfit are the save's last (the player setup's, which
+// the game saves) when they are that rider's and the bike is open, else
+// the first. The trick modifiers are the save's. Leaving the level for the
+// front end (RUN FINISHED's lines, through the game's own exit question)
+// leaves the game for the collection's menu instead, when the app has one.
 
 #include "dave_mirra_devstart.h"
 #include "sym/game_overrides/dave_mirra_devstart.cpp.h"
 
+#include "overrides/zge_host.h"
 #include "machine.h"
 #include "runtime/boot_config.h"
 #include "runtime/pad.h"
@@ -73,6 +96,9 @@ namespace dave_mirra::devstart
         // The menu mode of the front end's menus (menu/menu_mode.h): the
         // intro's modes come before it.
         constexpr uint32_t kMenuFrontEnd = 0;
+        // (the intro's last: the front end state is entered with it, until
+        // the main menu takes the focus)
+        constexpr uint32_t kMenuIntroEndClosed = 7;
         // zgui's focus widget follows its root in zgui's globals
         // (zge/zgui/widget.h Zgui: root +0x0C, focus +0x10).
         constexpr uint32_t kZguiFocusAfterRoot = 4u;
@@ -137,11 +163,19 @@ namespace dave_mirra::devstart
             bool opening = false;              // the row's level opened in the characters' records for the pick
             std::vector<uint8_t> openedBefore; // each character's open bit as it was (0: it was shut)
             uint32_t gameLevel = 0;            // the row's game level
+            bool gameLevelKnown = false;       // (the direct start: known without the row opened)
             bool keepRecords = false;          // ZX_DM2_KEEP_LEVEL_RECORDS
             std::vector<uint8_t> recordsBefore; // the level's saved records as the save had them
             int recordsPutBack = 0;
             std::chrono::steady_clock::time_point crossed, placed;
             PS2Machine *runtime = nullptr;
+            // ZX_DEV_START_DIRECT: the start with no menu walked.
+            bool direct = false;
+            bool directAsked = false; // bmxStartGame called
+            bool riderGiven = false;  // ZX_DEV_START_SKATER named a character
+            bool leftSaid = false;
+            uint64_t vsync = 0;       // the last VBlank's count
+            PS2Machine::RecompiledFunction frontEndFrame = nullptr;
         };
         State &devStart() { return zx::session::state<State>(); }
 
@@ -245,7 +279,7 @@ namespace dave_mirra::devstart
         void keepRecords(const uint8_t *rdram)
         {
             State &s = devStart();
-            if (!s.keepRecords || !s.recordsBefore.empty() || s.openedBefore.empty())
+            if (!s.keepRecords || !s.recordsBefore.empty() || (s.openedBefore.empty() && !s.gameLevelKnown))
                 return;
             for (uint32_t i = 0; i < kLevelRecordsBytes; ++i)
                 s.recordsBefore.push_back(byte(rdram, levelRecords(s.gameLevel) + i));
@@ -299,9 +333,121 @@ namespace dave_mirra::devstart
             return y == y; // a number: the physics has placed it
         }
 
+        // ---- the direct start (ZX_DEV_START_DIRECT) ----------------------------
+
+        constexpr uint32_t kRideTypeFreeRide = 3u;   // g_currentRideType: FREERIDE (the main menu's item sets it)
+        constexpr uint32_t kOpenCharacters = 14u;    // characters 0 .. 13: the pros, open in every save
+        constexpr uint32_t kBuiltInCharacters = 17u; // with the three to win; the created riders after them
+        constexpr uint32_t kCharacterLocked = 0x1u;  // RiderCharacter::flags (games/dm2/game/players.h)
+        constexpr uint32_t kCharacterOpenBikes = 0x64u, kCharacterOpenLooks = 0x65u;
+        constexpr uint32_t kCharacterFirstName = 0x04u, kCharacterLastName = 0x24u;
+        // PlayerSetup (games/dm2/game/players.h): the player's last rider,
+        // outfit and bike, in the saved game.
+        constexpr uint32_t kSetupCharacter = 0x03u, kSetupOutfit = 0x04u, kSetupBike = 0x05u;
+
+        void writeWord(uint8_t *rdram, uint32_t address, uint32_t value)
+        {
+            if (uint8_t *p = getMemPtr(rdram, address))
+                std::memcpy(p, &value, 4);
+        }
+
+        std::string guestText(const uint8_t *rdram, uint32_t address, size_t limit)
+        {
+            std::string text;
+            for (size_t i = 0; i < limit; ++i)
+            {
+                const uint8_t *p = getConstMemPtr(rdram, address + static_cast<uint32_t>(i));
+                if (!p || !*p)
+                    break;
+                text += static_cast<char>(*p);
+            }
+            return text;
+        }
+
+        bool characterOpen(const uint8_t *rdram, uint32_t character)
+        {
+            return character < kBuiltInCharacters &&
+                   (word(rdram, sym::dm2::g_riderCharacters + character * kCharacterBytes) & kCharacterLocked) == 0u;
+        }
+
+        // The front end's frame (frontEndFrame), replaced for the direct
+        // start: on its first frame with the front end entered and no state
+        // change asked, the menus' words written and bmxStartGame called, as
+        // the level select's script does; then the frame as ever.
+        void frontEndFrameHook(uint8_t *rdram, R5900Context *ctx, PS2Machine *runtime)
+        {
+            State &s = devStart();
+            if (s.direct && !s.directAsked && s.step != Step::Done && byte(rdram, sym::dm2::g_currentGameState) == kGameStateFrontEnd &&
+                byte(rdram, sym::dm2::g_gameStateChange) == 0u &&
+                (word(rdram, sym::dm2::g_menuMode) == kMenuFrontEnd || word(rdram, sym::dm2::g_menuMode) == kMenuIntroEndClosed))
+            {
+                s.directAsked = true;
+                if (s.entry < 0)
+                    s.entry = resolveEntry(s.level);
+                if (s.entry < 0 || s.entry >= static_cast<int>(kParkEntry))
+                {
+                    std::cerr << "[devstart] no level select value for " << s.level << std::endl;
+                    fail("level");
+                }
+                else
+                {
+                    const uint32_t lastRider = byte(rdram, sym::dm2::g_playerSetups + kSetupCharacter);
+                    uint32_t rider = s.riderGiven ? s.rider : lastRider;
+                    if (!(rider < kOpenCharacters || characterOpen(rdram, rider)))
+                        rider = characterOpen(rdram, lastRider) ? lastRider : 0u;
+                    // The save's last bike and outfit when they are this rider's.
+                    uint32_t bike = rider == lastRider ? byte(rdram, sym::dm2::g_playerSetups + kSetupBike) : 0u;
+                    uint32_t outfit = rider == lastRider ? byte(rdram, sym::dm2::g_playerSetups + kSetupOutfit) : 0u;
+                    const uint32_t character = sym::dm2::g_riderCharacters + rider * kCharacterBytes;
+                    if (bike >= byte(rdram, character + kCharacterOpenBikes))
+                        bike = 0u;
+                    if (outfit >= byte(rdram, character + kCharacterOpenLooks))
+                        outfit = 0u;
+                    writeWord(rdram, sym::dm2::g_currentRideType, kRideTypeFreeRide);
+                    writeWord(rdram, sym::dm2::g_currentRiderCount, 1u);
+                    writeWord(rdram, sym::dm2::g_currentRiders, rider);
+                    writeWord(rdram, sym::dm2::g_currentBikes, bike);
+                    writeWord(rdram, sym::dm2::g_currentRiderOutfits, outfit);
+                    writeWord(rdram, sym::dm2::g_currentLevel, static_cast<uint32_t>(s.entry));
+                    // (as the level select's own update, bmxmenuGameLevelUpdate)
+                    writeWord(rdram, sym::dm2::g_currentGameLevel, byte(rdram, sym::dm2::g_levelMenuGameLevels + static_cast<uint32_t>(s.entry)));
+                    s.gameLevel = byte(rdram, sym::dm2::g_levelMenuGameLevels + static_cast<uint32_t>(s.entry));
+                    s.gameLevelKnown = s.gameLevel < kGameLevels;
+                    keepRecords(rdram);
+                    const uint32_t stack = (getRegU32(ctx, 29) - 0x400u) & ~0xFu;
+                    runtime->callGuestFunction(rdram, ctx, sym::dm2::bmxStartGame, {}, stack);
+                    s.crossed = std::chrono::steady_clock::now();
+                    s.step = Step::Loading;
+                    std::cout << "[devstart] direct: the front end's first frame (vsync " << s.vsync << ", " << s.bootPresses
+                              << " Start press(es) through the intro); FREERIDE level select value " << s.entry << " ("
+                              << s.level << ") asked with rider " << rider << " ("
+                              << guestText(rdram, character + kCharacterFirstName, 0x20) << " "
+                              << guestText(rdram, character + kCharacterLastName, 0x20) << "), bike " << bike << ", outfit " << outfit
+                              << ": no menu walked" << std::endl;
+                }
+            }
+            s.frontEndFrame(rdram, ctx, runtime);
+        }
+
+        // At VBlank after the direct start placed the rider: the level
+        // state left for the front end (the game's exit question answered)
+        // is the game left for the collection's menu, which shows its map
+        // list again. Without a menu to go to, the game's own front end.
+        void leaveForCollection(const uint8_t *rdram)
+        {
+            State &s = devStart();
+            if (s.leftSaid || !zge_host::inCollection() || byte(rdram, sym::dm2::g_currentGameState) != kGameStateLevel ||
+                byte(rdram, sym::dm2::g_gameStateChange) == 0u || byte(rdram, sym::dm2::g_nextGameState) != kGameStateFrontEnd)
+                return;
+            s.leftSaid = true;
+            std::cout << "[devstart] direct: the level left for the front end: no front end of the game's" << std::endl;
+            zge_host::exitToCollection("dm2", "the level's exit");
+        }
+
         void onVsync(uint8_t *rdram, uint64_t now)
         {
             State &s = devStart();
+            s.vsync = now;
             if (s.step == Step::Done || !rdram)
                 return;
             if (s.pressed && now >= s.releaseAt)
@@ -319,6 +465,17 @@ namespace dave_mirra::devstart
                 // Start through the movies while the game is in its intro
                 // state; its card check and auto load run by themselves to
                 // the main menu, settled 90 vsyncs.
+                if (s.direct)
+                {
+                    // The front end's first frame starts the level
+                    // (frontEndFrameHook); Start through the intro until then.
+                    if (now >= 120u && byte(rdram, sym::dm2::g_currentGameState) == kGameStateIntro && s.bootPresses < 200)
+                    {
+                        ++s.bootPresses;
+                        press(kStart, now, 4, 16); // (through the intro as fast as its screens take a press)
+                    }
+                    return;
+                }
                 if (mainMenuUp(rdram))
                 {
                     s.waitUntil = now + 90u;
@@ -448,12 +605,15 @@ namespace dave_mirra::devstart
                 if (riderPlaced(rdram))
                 {
                     s.placed = std::chrono::steady_clock::now();
-                    std::cout << "[devstart] placed in level " << word(rdram, sym::dm2::g_currentGameLevel) << " (" << s.level
-                              << "): load " << seconds(s.crossed) << " s from the level select's Cross" << std::endl;
+                    std::cout << "[devstart] placed in level " << static_cast<uint32_t>(byte(rdram, sym::dm2::g_sessionLevel)) << " (" << s.level
+                              << ") at vsync " << now << ": load " << seconds(s.crossed)
+                              << (s.direct ? " s from the start with no menu" : " s from the level select's Cross") << std::endl;
                     s.step = Step::Placed;
                 }
                 return;
             case Step::Placed:
+                if (s.direct)
+                    leaveForCollection(rdram);
                 if (s.quitAfter >= 0.0 && seconds(s.placed) >= s.quitAfter)
                 {
                     std::cout << "[devstart] done: stopping the runner" << std::endl;
@@ -479,6 +639,19 @@ namespace dave_mirra::devstart
         {
             s.askRider = std::strcmp(rider, "ask") == 0;
             s.rider = s.askRider ? 0u : static_cast<uint32_t>(std::atoi(rider));
+            s.riderGiven = !s.askRider;
+        }
+        if (const char *direct = zx::boot::text("ZX_DEV_START_DIRECT"); direct && direct[0] == '1')
+        {
+            s.frontEndFrame = runtime.lookupFunction(sym::dm2::frontEndFrame);
+            // (the park's entry is the park editor's load and play: through the menus)
+            s.direct = resolveEntry(s.level) != static_cast<int>(kParkEntry) && (s.frontEndFrame != nullptr) &&
+                       runtime.replaceFunction(sym::dm2::frontEndFrame, &frontEndFrameHook);
+            if (!s.direct)
+                std::cerr << "[devstart] no direct start here (the park's entry, or its function is not there): through the menus"
+                          << std::endl;
+            else
+                s.askRider = false; // (the rider is a character there, never asked for)
         }
         if (const char *quit = zx::boot::text("ZX_DEV_START_QUIT"); quit && *quit)
             s.quitAfter = std::atof(quit);
@@ -490,7 +663,8 @@ namespace dave_mirra::devstart
         s.runtime = &runtime;
         runtime.addVSyncHook([](uint8_t *rdram, uint64_t vsync) { onVsync(rdram, vsync); });
         std::cout << "[devstart] on: FREERIDE level " << s.level << ", rider "
-                  << (s.askRider ? std::string("chosen by the player") : std::to_string(s.rider)) << std::endl;
+                  << (s.askRider ? std::string("chosen by the player") : s.riderGiven || !s.direct ? std::to_string(s.rider) : "the save's last")
+                  << (s.direct ? ", direct (no menu walked)" : "") << std::endl;
     }
 }
 

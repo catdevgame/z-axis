@@ -701,6 +701,26 @@ void GS::makePresentationPicture(uint32_t slot, PresentationPicture &out, uint64
     out.onGpu = out.has && frame.onGpu;
     out.pixels = std::move(frame.pixels);
     out.vsync = request.vsyncTick;
+    // ZX_GS_STALL_MS=<n> or <a>-<b> (a test of a host too slow for the game's rate: frame interpolation under 60):
+    // the frame takes n ms longer to make (from a to b, a different one each frame), with no lock held.
+    static const std::pair<int, int> stallMs = []
+    {
+        int a = 0, b = 0;
+        if (const char *v = std::getenv("ZX_GS_STALL_MS"))
+        {
+            a = b = std::clamp(std::atoi(v), 0, 100);
+            if (const char *dash = std::strchr(v, '-'))
+                b = std::clamp(std::atoi(dash + 1), a, 100);
+        }
+        return std::make_pair(a, b);
+    }();
+    if (stallMs.second > 0)
+    {
+        static uint32_t seed = 12345u;
+        seed = seed * 1664525u + 1013904223u;
+        const int span = stallMs.second - stallMs.first + 1;
+        std::this_thread::sleep_for(std::chrono::microseconds(stallMs.first * 1000 + static_cast<int>((seed >> 8) % static_cast<uint32_t>(span * 1000))));
+    }
     const auto made = std::chrono::steady_clock::now();
     out.madeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(made.time_since_epoch()).count();
     out.makingNs = std::chrono::duration_cast<std::chrono::nanoseconds>(made - started).count();

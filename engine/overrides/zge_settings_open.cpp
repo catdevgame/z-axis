@@ -3,6 +3,7 @@
 #include "zge_settings_open.h"
 #include "zge_settings.h"
 
+#include "runtime/pad.h"
 #include "runtime/session.h"
 #include "runtime/settings_registry.h"
 
@@ -29,6 +30,13 @@ namespace zge_host::settings_open
         void log(const char *what)
         {
             std::cout << "[" << state().hooks.game << "] settings: " << what << std::endl;
+        }
+
+        // Android's Back opens the pause menu where play runs (PSPadBackend::setPlayRuns).
+        bool playRuns(const uint8_t *rdram)
+        {
+            const Hooks &hooks = state().hooks;
+            return hooks.inLevel && hooks.playing && hooks.inLevel(rdram) && hooks.playing(rdram);
         }
 
         // The app asked (the window thread).
@@ -66,7 +74,11 @@ namespace zge_host::settings_open
         st.hooks = hooks;
         st.runtime = &runtime;
         zx::settings::setOpenHandler(&requested);
-        zx::session::onEnd([] { zx::settings::setOpenHandler({}); });
+        PSPadBackend::setPlayRuns(&playRuns);
+        zx::session::onEnd([] {
+            zx::settings::setOpenHandler({});
+            PSPadBackend::setPlayRuns(nullptr);
+        });
         if (zge_host::settings::tracing())
             log("Settings... opens the page by the game's own Start and pause menu");
     }

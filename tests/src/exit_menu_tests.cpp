@@ -138,6 +138,35 @@ void register_exit_menu_tests()
             t.IsTrue(!dave_mirra::exit_menu::patchMainMenu(other) && other == copy, "another script: left alone");
         });
 
+        tc.Run("Android's Back in the bike games' pause menus: Triangle is their Continue", [](TestCase &t)
+        {
+            // (a script has more than one object: findObject takes a span of the whole text for the top level)
+            const std::string after = "OBJECT \"guiGroup\" \"After\"\r\n{\r\n}\r\n";
+            const std::string dm2 = "OBJECT \"guiGroup\" \"InGameUI\"\r\n{\r\n\tOBJECT \"guiFrame\" \"FramePause\"\r\n\t{\r\n"
+                                    "\t\tOBJECT \"guiMenu\" \"Menu\"\r\n\t\t{\r\n\t\t\tSelectedIndex\t0\r\n"
+                                    "\t\t\tOnItemSelect\t\"CALL bmxoverlayPauseHandler\"\r\n\t\t}\r\n\t}\r\n}\r\n" + after;
+            std::string text = dm2;
+            t.IsTrue(dave_mirra::exit_menu::patchPauseBack(text), "DM2: patched");
+            t.IsTrue(text.find("\t\t\tOnItemSelect\t\"CALL bmxoverlayPauseHandler\"\r\n"
+                               "\t\t\tOnCancel\t\"SET SelectedIndex {0}\\nCALL bmxoverlayPauseHandler\"\r\n\t\t}\r\n") != std::string::npos,
+                     "DM2: the first line, then the menu's own handler");
+
+            const std::string bmx = "OBJECT \"guiGroup\" \"UI_overlay\"\r\n{\r\n\tOBJECT \"guiFrame\" \"FramePause\"\r\n\t{\r\n"
+                                    "\t\tOBJECT \"guiMenu\" \"Menu\"\r\n\t\t{\r\n\t\t\tSelectedIndex\t0\r\n"
+                                    "\t\t\tOnItemSelect\t{\r\n\t\t\t\tSET Root.MsgType {0}\r\n\t\t\t\tCALL bmxuiHandler\r\n\t\t\t\t}\r\n"
+                                    "\t\t}\r\n\t}\r\n}\r\n" + after;
+            text = bmx;
+            t.IsTrue(bmx_xxx::exit_menu::patchPauseBack(text), "BMX XXX: patched");
+            t.IsTrue(text.find("\t\t\tOnCancel\t{\r\n\t\t\t\tSET SelectedIndex {0}\r\n\t\t\t\tSET Root.MsgType {0}\r\n"
+                               "\t\t\t\tCALL bmxuiHandler\r\n\t\t\t\t}\r\n\t\t}\r\n") != std::string::npos,
+                     "BMX XXX: the first line, then the menu's own handler");
+
+            std::string other = bmx;
+            t.IsTrue(!dave_mirra::exit_menu::patchPauseBack(other) && other == bmx, "another script: left alone (DM2)");
+            other = dm2;
+            t.IsTrue(!bmx_xxx::exit_menu::patchPauseBack(other) && other == dm2, "another script: left alone (BMX XXX)");
+        });
+
         tc.Run("DM2's pause lines", [](TestCase &t)
         {
             // Continue, Options, Trick List, View Records, End Run (action 5).

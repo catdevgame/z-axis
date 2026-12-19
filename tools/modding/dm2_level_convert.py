@@ -94,6 +94,10 @@ MATI_COLOURS = bytes.fromhex("e5e5e5ff" "ffffffff" "191919ff")
 MATI_LAYER_STATE = bytes.fromhex("1c00000000000040f082f7090101001c")
 
 
+SPAWN_DROP = 3.0        # a spawn higher than this over its floor is lowered (DM2 looks 4 m down, its own are within 1.8) ...
+SPAWN_HEIGHT = 1.0      # ... to this far above it (m)
+
+
 def dm2_globals_tags(g):
     """DM2's Globals record (games/dm2/level/level_globals.cpp: colours group at offsets 0 the scene light, 4 the
     clear colour, 8 the fog colour; floats at 12 the fog start, 16 the far clip), as all 17 stock levels' and
@@ -151,6 +155,7 @@ class Dm2Converter(C.Converter):
     DYNAMICS = DM2_DYNAMICS
     TEXEL_BUDGET_KB = 2560
     TEXTURE_SIDE = 128
+    DECALS_FIRST = True     # (ZGE2 draws the objects with a blended material in the order they are placed)
     PARTS_IN_VIEW = 682
     PARTS_IN_VIEW_SOURCE = "Devil's Peak, DM2's most instanced parts (its levels have no zones)"
     LEVEL_BYTES = 10068316
@@ -226,9 +231,9 @@ class Dm2Converter(C.Converter):
 
     def geo_object(self, piece, object_id):
         part_id = object_id + 1
-        surfaces = sorted({s for s, _, _, _ in piece.faces})
+        surfaces = self.surfaces_of(piece)
         local = {s: i for i, s in enumerate(surfaces)}
-        faces = [W.Face.make(local[s], a, b, c, collides=piece.collides, two_sided=self.surfaces[s].faces_two_sided or self.surfaces[s].two_sided) for s, a, b, c in piece.faces]
+        faces = [W.Face.make(local[s], a, b, c, collides=piece.collides and not self.surfaces[s].loose, two_sided=self.surfaces[s].faces_two_sided or self.surfaces[s].two_sided) for s, a, b, c in piece.faces]
         groups = []
         for s in surfaces:
             groups += C.pack_strips(local[s], C.stripify([(a, b, c) for ss, a, b, c in piece.faces if ss == s]))
@@ -275,9 +280,11 @@ class Dm2Converter(C.Converter):
                 continue
             obj = objects[inst.geometry_id]
             part = obj.parts[0][0]
-            world = [tuple(a + b for a, b in zip(L.quat_rotate(inst.rotation, p), inst.position)) for p in part.positions]
+            world = [inst.world(p) for p in part.positions]
             records, index_of, indices = [], {}, [None] * (3 * len(part.faces))
             for f, face in enumerate(part.faces):
+                if not face.flags & W.Face.COLLIDES:
+                    continue
                 for k in range(3):
                     a, b = world[face.vertices[k]], world[face.vertices[(k + 1) % 3]]
                     mark = next((m for m in index.near(a) if C.on_segment(a, m) and C.on_segment(b, m)), None)
@@ -295,7 +302,19 @@ class Dm2Converter(C.Converter):
                                                                  ", ".join("link kind %d x%d" % (r.link_kind, sum(1 for i in indices if i == n))
                                                                            for n, r in enumerate(records))))
 
+    def lower_spawns(self):
+        """Each spawn more than SPAWN_DROP above its floor put SPAWN_HEIGHT above it: DM2 starts a rider on a face within
+        4 m below the spawn, else at another spawn (games/dm2/rider/physics/respawn.cpp spawnFaceFits), where AI and BMX
+        XXX drop the player from any height (Industrial's start is 11 m up)."""
+        floors = self.floors()
+        for i, (name, position, rotation) in enumerate(self.spawns):
+            y = self.floor_below(floors, position)
+            if y is not None and y - position[1] > SPAWN_DROP:
+                self.report.did("spawn %s was %.1f m above its floor: lowered to it" % (name, y - position[1]))
+                self.spawns[i] = (name, (position[0], y - SPAWN_HEIGHT, position[2]), rotation)
+
     def scene_data(self):
+        self.lower_spawns()
         points = [M.ScenePoint.spawn(name, position, rotation, tags=self.SPAWN_TAGS) for name, position, rotation in self.spawns]
         if not any(p.name == W.PLAYER_ONE for p in points):
             self.report.error("no PlayerOne spawn (an empty node tagged #spawn=PlayerOne): the rider has nowhere to start")

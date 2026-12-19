@@ -384,7 +384,15 @@ def by_manifest(d, entries):
     if why:
         print(f'make-app: {d} is not what its manifest lists ({why}): hashing every file', file=sys.stderr)
         return None
+    print(f'make-app: {d} is what its manifest lists ({len(have)} files): keyed by the manifest, no file read', file=sys.stderr)
     return 'manifest ' + hashlib.sha256(data).hexdigest()
+def file_sha256(path):
+    """(hashlib.file_digest is Python 3.11's: this runs on the 3.9 of Xcode's command line tools too)"""
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for block in iter(lambda: fh.read(1 << 20), b''):
+            h.update(block)
+    return h.digest()
 for arg in sys.argv[1:]:
     name, _, value = arg.partition('=')
     for n, d in enumerate(value.split(';')):
@@ -395,8 +403,7 @@ for arg in sys.argv[1:]:
         if key is None:
             h = hashlib.sha256()
             for e in entries:
-                with open(e.path, 'rb') as fh:
-                    h.update(e.name.encode() + b'\0' + hashlib.file_digest(fh, 'sha256').digest())
+                h.update(e.name.encode() + b'\0' + file_sha256(e.path))
             key = h.hexdigest()
         print(name, n, len(entries), key)
 PY

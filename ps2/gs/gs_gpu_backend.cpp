@@ -2,6 +2,7 @@
 // this file for the design, what is supported and what is not.
 
 #include "gs/gs_gpu_backend.h"
+#include "gs/gs_gpu_formats.h"
 #include "gs/gs_gpu_texture_check.h"
 #include "gs/gs_interpolate.h"
 #include "gs/gs_quality.h"
@@ -468,11 +469,12 @@ struct GSGpuBackend::Impl
     {
         uint8_t reproject = 0;
         uint8_t stq = 0;
+        uint8_t left = 0; // ZX_INTERP_TINT: Z tested as a 3D primitive is, and not moved (a sprite, a point, at one Z)
         float ofx = 0.0f, ofy = 0.0f, zScale = 0.0f;
         SDL_Rect scissor{};
         bool operator==(const GsTag &o) const
         {
-            return reproject == o.reproject && stq == o.stq && ofx == o.ofx && ofy == o.ofy && zScale == o.zScale &&
+            return reproject == o.reproject && stq == o.stq && left == o.left && ofx == o.ofx && ofy == o.ofy && zScale == o.zScale &&
                    scissor.x == o.scissor.x && scissor.y == o.scissor.y && scissor.w == o.scissor.w &&
                    scissor.h == o.scissor.h;
         }
@@ -662,10 +664,10 @@ struct GSGpuBackend::Impl
     // textures), by the texture filtering option (gs_quality.h Anisotropy):
     // [0 trilinear, 1..4 trilinear with 2x..16x anisotropic][u clamp][v clamp].
     SDL_GPUSampler *filterSampler[5][2][2]{};
-    bool replBc2 = false; // the device samples BC2
-    // The block formats a texture pack's DDS pictures come in (BC1, BC2,
-    // BC3, BC7) that the device samples; a picture in one it does not is
-    // decoded to RGBA8 when uploaded.
+    // The block formats replacement pictures come in (the Xbox pictures'
+    // BC2; a texture pack's DDS pictures' BC1, BC2, BC3, BC7) that the
+    // device samples; a picture in one it does not (ARM's Mali samples
+    // none) is decoded to RGBA8 when uploaded (gs_gpu_formats.h).
     bool replBlockFormat[4]{};
     std::unordered_map<const zx::texture_replace::Picture *, ReplTex> replTextures;
     // replacementTexture's last entry (pointers into an unordered_map stay
@@ -952,8 +954,14 @@ struct GSGpuBackend::Impl
         interp.timing = envFlag("ZX_INTERP_TIMING");
         interp.force = envFlag("ZX_INTERP_FORCE");
         interp.mathAtOne = envFlag("ZX_INTERP_MATH_AT_ONE");
+        if (const char *tint = std::getenv("ZX_INTERP_TINT"); tint && tint[0] >= '1' && tint[0] <= '3' && !tint[1])
+            interp.tint = tint[0] - '0';
+        if (const char *hold = std::getenv("ZX_INTERP_HOLD"); hold && hold[0] == '4' && !hold[1])
+            interp.hold = 4;
         // ZX_INTERP_LEAVE=letters (measuring what a picture between costs): c the start copies, p the passes,
-        // f the fog and FXAA passes, r the presentation left out (the picture is then wrong).
+        // f the fog and FXAA passes, r the presentation left out (the picture is then wrong); k: the display
+        // buffers start from the newer frame's copies, never from the picture between before (interp.kept); u: a
+        // draw unmatched or jumped stays where the newer frame has it, not moved with the camera.
         if (const char *leave = std::getenv("ZX_INTERP_LEAVE"))
             interp.leave = leave;
         if (const char *v = std::getenv("ZX_NATIVE_GPU"); v && v[0] == '0')
@@ -1166,18 +1174,20 @@ struct GSGpuBackend::Impl
                     filterSampler[a][cu][cv] = SDL_CreateGPUSampler(dev, &ri);
                 }
             }
-        replBc2 = SDL_GPUTextureSupportsFormat(dev, SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D,
-                                               SDL_GPU_TEXTUREUSAGE_SAMPLER);
-        if (!replBc2)
-            std::cerr << "[gs-gpu] the device has no BC2 textures: no replacement textures" << std::endl;
         for (zx::texture_replace::Format f : {zx::texture_replace::Format::BC1, zx::texture_replace::Format::BC2,
                                                 zx::texture_replace::Format::BC3, zx::texture_replace::Format::BC7})
-            replBlockFormat[blockFormatSlot(f)] =
+            replBlockFormat[zx::gs_gpu::blockFormatSlot(f)] =
                 SDL_GPUTextureSupportsFormat(dev, gpuFormatOf(f), SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
-        // ZX_GS_DECODE_PACK_BLOCKS=1: block pictures decoded as on a device without the formats.
-        if (envFlag("ZX_GS_DECODE_PACK_BLOCKS"))
+        // ZX_GS_DECODE_PACK_BLOCKS=1, or ZX_GPU_BARE=1 (gs_gpu_formats.h: with the device made without clip
+        // distances too): block pictures decoded as on a device without the formats.
+        const bool forcedDecode = envFlag("ZX_GS_DECODE_PACK_BLOCKS") || zx::gs_gpu::bareGpuAsked();
+        if (forcedDecode)
             for (bool &supported : replBlockFormat)
                 supported = false;
+        if (!std::all_of(std::begin(replBlockFormat), std::end(replBlockFormat), [](bool b) { return b; }))
+            std::cerr << "[gs-gpu] replacement pictures in " << zx::gs_gpu::missingBlockFormats(replBlockFormat)
+                      << (forcedDecode ? " (asked: ZX_GPU_BARE or ZX_GS_DECODE_PACK_BLOCKS)" : " (the device samples none)")
+                      << " are decoded to RGBA8 when uploaded" << std::endl;
 
         dummyRgba = createTexture(1, 1, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER);
         dummyIndex = createTexture(1, 1, SDL_GPU_TEXTUREFORMAT_R8_UINT, SDL_GPU_TEXTUREUSAGE_SAMPLER);
@@ -1597,14 +1607,16 @@ struct GSGpuBackend::Impl
                 seedStock(size, size, SDL_GPU_TEXTUREFORMAT_R8_UINT, 1, 8);
                 seedStock(size, size, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 1, 4);
             }
-            if (replBc2)
-                for (uint32_t size : {64u, 128u, 256u, 512u})
-                {
-                    uint32_t levels = 1;
-                    while ((size >> levels) >= 1u)
-                        ++levels;
-                    seedStock(size, size, SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM, levels, size >= 512u ? 4u : 8u);
-                }
+            // (the Xbox pictures' shapes: BC2, or RGBA8 where the device samples none and they are decoded)
+            const SDL_GPUTextureFormat xboxFormat =
+                gpuFormatOf(zx::gs_gpu::uploadFormat(zx::texture_replace::Format::BC2, replBlockFormat));
+            for (uint32_t size : {64u, 128u, 256u, 512u})
+            {
+                uint32_t levels = 1;
+                while ((size >> levels) >= 1u)
+                    ++levels;
+                seedStock(size, size, xboxFormat, levels, size >= 512u ? 4u : 8u);
+            }
             stockStop = false;
         }
         stockThread = std::thread([this]()
@@ -4929,7 +4941,7 @@ struct GSGpuBackend::Impl
     // sub-rectangle.
     ReplTex *replacementForObject(ObjTag &t, uint64_t paletteContent, uint64_t clamp, uint32_t texW, uint32_t texH)
     {
-        if (!replBc2 || t.note.keyHash == 0u)
+        if (t.note.keyHash == 0u)
             return nullptr;
         const uint64_t gen = zx::texture_replace::generation();
         if (t.picGen != gen)
@@ -5013,18 +5025,6 @@ struct GSGpuBackend::Impl
         default: return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         }
     }
-    // A block format's place in replBlockFormat.
-    static uint32_t blockFormatSlot(zx::texture_replace::Format format)
-    {
-        switch (format)
-        {
-        case zx::texture_replace::Format::BC1: return 0;
-        case zx::texture_replace::Format::BC2: return 1;
-        case zx::texture_replace::Format::BC3: return 2;
-        default: return 3; // BC7
-        }
-    }
-
     // The GPU copy of a picture, uploaded on first use (null while this
     // frame's upload budget is spent: the PS2 texture is drawn meanwhile).
     // A picture in a block format the device does not sample is uploaded
@@ -5051,13 +5051,8 @@ struct GSGpuBackend::Impl
             replGpuBytes -= std::min(replGpuBytes, it->second.bytes);
             replTextures.erase(it);
         }
-        const bool decode = zx::texture_replace::isBlockFormat(pic->format) && !replBlockFormat[blockFormatSlot(pic->format)];
-        zx::texture_replace::Picture shape; // the levels as uploaded (no texels)
-        shape.width = pic->width;
-        shape.height = pic->height;
-        shape.mips = pic->mips;
-        shape.format = decode ? zx::texture_replace::Format::RGBA8 : pic->format;
-        const size_t size = shape.levelOffset(shape.mips);
+        const bool decode = zx::gs_gpu::uploadFormat(pic->format, replBlockFormat) != pic->format;
+        const size_t size = zx::gs_gpu::uploadBytes(*pic, replBlockFormat);
         if (replUploadedThisFrame > 0u && replUploadedThisFrame + size > kReplUploadPerFrame)
             return nullptr;
         if (fromPack && packUploadedThisFrame > 0u && packUploadedThisFrame + size > packUploadPerFrame)
@@ -5066,7 +5061,15 @@ struct GSGpuBackend::Impl
             packUploadedThisFrame += size;
         zx::ftrace::Scope traceRepl(zx::ftrace::kReplacementUpload, zx::ftrace::kReplacementUpload + 100,
                                       static_cast<uint16_t>(std::min<size_t>(size >> 16, 65535u)));
-        const zx::texture_replace::PicturePtr texels = decode ? zx::texture_dds::asRgba8(pic) : pic;
+        zx::texture_replace::PicturePtr texels = pic;
+        if (decode)
+        {
+            const auto started = std::chrono::steady_clock::now();
+            texels = zx::texture_dds::asRgba8(pic);
+            ++stats.replacementDecoded;
+            stats.replacementDecodeNanoseconds += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        }
         SDL_GPUTexture *t = pooledTexture(texels->width, texels->height, gpuFormatOf(texels->format), SDL_GPU_TEXTUREUSAGE_SAMPLER,
                                           texels->mips, kSiteReplacement);
         if (!t)
@@ -5141,8 +5144,6 @@ struct GSGpuBackend::Impl
     // nor with REGION_REPEAT over a sub-rectangle.
     ReplTex *replacementFor(TexEntry &e, uint64_t paletteContent, uint64_t clamp)
     {
-        if (!replBc2)
-            return nullptr;
         const uint64_t gen = zx::texture_replace::generation();
         if (!e.rgbHashed && !contentKeys)
             return nullptr;
@@ -6103,7 +6104,7 @@ struct GSGpuBackend::Impl
             pass.color != color || (needDepth && pass.depth != depth) || color->stale || (depth && depth->stale))
             return;
         if (entry && (entry->gathered || entry->tex == nullptr || entry->checkedEpoch != epoch ||
-                      (replBc2 && (contentKeys || entry->rgbHashed))))
+                      contentKeys || entry->rgbHashed))
             return;
         std::memcpy(&m.state, &batch.state, sizeof(GSDrawState)); // (padding too: sameDrawState compares bytes)
         m.coordMode = coordMode;
@@ -6282,6 +6283,8 @@ struct GSGpuBackend::Impl
             gsTag.scissor = SDL_Rect{static_cast<int>(ctx.scissor.x0), static_cast<int>(ctx.scissor.y0),
                                      static_cast<int>(ctx.scissor.x1), static_cast<int>(ctx.scissor.y1)};
         }
+        else if (interp.on && interp.tint == 2 && ((ctx.test >> 16) & 1u) != 0u && ((ctx.test >> 17) & 3u) >= 2u)
+            gsTag.left = 1;
         const uint32_t texW = st.textureWidth, texH = st.textureHeight;
 
         GpuVertex v[6];
@@ -7426,6 +7429,30 @@ struct GSGpuBackend::Impl
         std::deque<std::unique_ptr<HeldFrame>> made; // newest last
         // Textures of the replay's own and of the held frames' start copies, by shape (formats, size, use).
         std::unordered_map<uint64_t, std::vector<SDL_GPUTexture *>> free;
+        // The display buffers of the last pictures between as their replays left them (kKept of them): what the
+        // next pair's picture at about the same t starts those buffers from. A game that draws the frame before
+        // over the new one (Motion Blur: AI, BMX XXX) reads it there, and in a picture between the frame before is
+        // the picture between before, at its own place: from the newer frame's start copy (the last real frame)
+        // the trail stands where that frame has it while the scene moves, half as long at one refresh and whole
+        // at the next.
+        struct KeptPicture
+        {
+            uint64_t to = 0; // the pair's newer frame (the one whose steps were replayed)
+            float t = 0.0f;
+            SDL_GPUTexture *live = nullptr; // the buffer's texture then
+            SDL_GPUTexture *tex = nullptr;
+            uint64_t shape = 0;
+        };
+        static constexpr size_t kKept = 4;
+        std::deque<KeptPicture> kept;
+        uint64_t chained = 0; // pictures between that started a buffer from a kept one
+        // The last picture between made (GSGpuBackend::PresentBetween gives it again when the pair's next cannot
+        // be made).
+        uint64_t lastFrom = 0, lastTo = 0;
+        float lastT = 0.0f;
+        GSGpuPicture lastOut{};
+        uint64_t again = 0;
+        uint64_t cameraOnly = 0; // unmatched and jumped draws moved with the view's camera alone
         std::vector<SDL_GPUTexture *> deferredRelease; // given back while a held frame drew with them
         std::array<PresentPicture, 2> pictures{};
         uint32_t nextPicture = 0;
@@ -7437,6 +7464,8 @@ struct GSGpuBackend::Impl
         bool force = false;                  // ZX_INTERP_FORCE=1: made at a cut or with nothing moved too
         bool mathAtOne = false;              // ZX_INTERP_MATH_AT_ONE=1: at t = 1 the matrices worked out too
         std::string leave;                   // ZX_INTERP_LEAVE (measuring)
+        int tint = 0;                        // ZX_INTERP_TINT=1|2|3: a class of draws tinted green in the pictures between
+        size_t hold = 3;                     // made frames held (ZX_INTERP_HOLD=4: zx-gsreplay --truth for DM2)
         double lastGpuMs = 0.0;
         uint64_t skips[static_cast<size_t>(zx::gs_interpolate::Skip::kCount)]{};
         uint64_t draws[static_cast<size_t>(zx::gs_interpolate::Draw::kCount)]{};
@@ -7731,8 +7760,12 @@ struct GSGpuBackend::Impl
             return;
         f->frame = request.frame;
         f->vsync = request.vsyncTick;
+        // (a game that shows what it drew a frame before, DM2: a pair is replayed from the frames before the two
+        // shown, three frames in a row; with three held the oldest went as soon as the next frame was made, and on
+        // a host a frame behind 62 % of the refreshes had no pair)
+        const size_t hold = interp.hold + (f->present.valid && !f->present.ownDrawing ? 1u : 0u);
         interp.made.push_back(std::move(interp.building));
-        while (interp.made.size() > 3u)
+        while (interp.made.size() > hold)
         {
             dropHeld(interp.made.front());
             interp.made.pop_front();
@@ -7767,6 +7800,10 @@ struct GSGpuBackend::Impl
             for (SDL_GPUTexture *t : list)
                 texcheck::releaseTexture(dev, t);
         interp.free.clear();
+        for (const Interp::KeptPicture &k : interp.kept)
+            texcheck::releaseTexture(dev, k.tex);
+        interp.kept.clear();
+        interp.lastOut = {};
         for (SDL_GPUTexture *t : interp.deferredRelease)
             releaseAfterSubmit.push_back(t);
         interp.deferredRelease.clear();
@@ -7990,6 +8027,7 @@ struct GSGpuBackend::Impl
 
         // The replay's targets, from the frame's start copies.
         std::vector<SDL_GPUTexture *> own(b->targets.size(), nullptr);
+        bool chainedHere = false;
         {
             SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commandBuffer());
             for (size_t i = 0; i < b->targets.size(); ++i)
@@ -8000,11 +8038,29 @@ struct GSGpuBackend::Impl
                     continue;
                 SDL_GPUTextureLocation src{}, dst{};
                 src.texture = h.start;
+                // A display buffer the pair before's picture at about this t left (interp.kept): from that one.
+                // Only when it is nearer in time to what this picture wants (one frame before it: the older
+                // frame's time less 1 - t) than the last real frame is, which is 1 - t after it.
+                if (!h.depth && !exact && interp.leave.find('k') == std::string::npos)
+                {
+                    const Interp::KeptPicture *best = nullptr;
+                    for (const Interp::KeptPicture &k : interp.kept)
+                        if (k.to == a->frame && k.live == h.live &&
+                            k.shape == heldShape(h.width * scaleX, h.height * scaleY, heldFormat(h), false) &&
+                            std::fabs(k.t - t) < 1.0f - t && (!best || std::fabs(k.t - t) < std::fabs(best->t - t)))
+                            best = &k;
+                    if (best)
+                    {
+                        src.texture = best->tex;
+                        chainedHere = true;
+                    }
+                }
                 dst.texture = own[i];
                 texcheck::copyTextureToTexture(copy, &src, &dst, h.width * scaleX, h.height * scaleY, 1, false);
             }
             SDL_EndGPUCopyPass(copy);
         }
+        interp.chained += chainedHere;
         auto ownOf = [&](SDL_GPUTexture *live) -> SDL_GPUTexture *
         {
             auto it = b->byLive.find(live);
@@ -8066,20 +8122,50 @@ struct GSGpuBackend::Impl
                 {
                     const Motion &m = b->motions[d.motion];
                     auto it = m.key ? a->byKey.find(m.key) : a->byKey.end();
+                    // ZX_INTERP_TINT: a class of draws tinted green (the shaders' F_NATIVE_TINT) in a picture between:
+                    // 1 the native draws left where the newer frame has them (no key, no match, a jump), 2 the
+                    // Z-tested GS-path primitives left there (sprites, points, at one Z), 3 those moved with the camera.
+                    if (interp.tint == 1)
+                        d.fu.cfg0[0] |= 16u;
                     if (!m.key)
                     {
                         countDraw(Draw::NoMotion);
                         continue;
                     }
+                    // A draw with no match in the older frame (a part of the level that came into view, a thing
+                    // that appeared) or that jumped: where the newer frame has it in the world, seen by the
+                    // view's camera at t as everything around it is. With the newer frame's camera it stood half
+                    // a frame of the camera's motion off the scene for the one refresh. Only a draw of the view's
+                    // own camera (not the sky's, not a thing drawn with a camera of its own).
+                    auto withCameraAtT = [&]()
+                    {
+                        const int view = static_cast<int>(m.key & 0xFFu);
+                        if (interp.leave.find('u') != std::string::npos || m.sky || view >= 4 || !camT[view].ok ||
+                            !camB[view].ok || std::memcmp(m.camera, camB[view].view, sizeof(m.camera)) != 0)
+                            return;
+                        float moved[4][4];
+                        if (!matrixBetween(m.world, m.camera, m.transform, m.world, m.camera, m.transform, m.world,
+                                           camT[view].view, t, moved))
+                            return;
+                        std::memcpy(d.nu.m, moved, sizeof(d.nu.m));
+                        if (m.clipped && matrixBetween(m.world, m.camera, m.clip, m.world, m.camera, m.clip, m.world,
+                                                       camT[view].view, t, moved))
+                            std::memcpy(d.nu.clip, moved, sizeof(d.nu.clip));
+                        if (interp.tint == 1)
+                            d.fu.cfg0[0] &= ~16u;
+                        ++interp.cameraOnly;
+                    };
                     if (it == a->byKey.end())
                     {
                         countDraw(Draw::Unmatched);
+                        withCameraAtT();
                         continue;
                     }
                     const Motion &p = a->motions[it->second];
                     if (gi::jumped(p.world, m.world))
                     {
                         countDraw(Draw::Jumped);
+                        withCameraAtT();
                         continue;
                     }
                     const int v = static_cast<int>(m.key & 0xFFu);
@@ -8098,6 +8184,8 @@ struct GSGpuBackend::Impl
                         continue;
                     }
                     std::memcpy(d.nu.m, transform, sizeof(d.nu.m));
+                    if (interp.tint == 1)
+                        d.fu.cfg0[0] &= ~16u;
                     if (m.clipped)
                     {
                         float clip[4][4];
@@ -8121,6 +8209,8 @@ struct GSGpuBackend::Impl
                     const int view = viewOf(d.gs.scissor);
                     if (view < 0 || !camB[view].ok || !camT[view].ok)
                         continue;
+                    if (interp.tint == 3)
+                        d.fu.cfg0[0] |= 16u;
                     for (uint32_t i = d.first; i < d.first + d.count && i < verts.size(); ++i)
                     {
                         GpuVertex &g = verts[i];
@@ -8140,6 +8230,8 @@ struct GSGpuBackend::Impl
                     }
                     countDraw(Draw::Reprojected);
                 }
+                else if (d.gs.left && interp.tint == 2)
+                    d.fu.cfg0[0] |= 16u;
             }
             // The pass's copy for shader blending, from the replay's target.
             SDL_GPUTexture *copyTex = nullptr;
@@ -8208,9 +8300,22 @@ struct GSGpuBackend::Impl
         }
         (void)t0;
         // The replay's textures back for the next one (the GPU uses them in submission order).
+        // (the display buffers shown are kept for the next pair's pictures: interp.kept)
         for (size_t i = 0; i < own.size(); ++i)
         {
             const HeldTarget &h = b->targets[i];
+            const bool shownBuffer = static_cast<int>(i) == src1 || static_cast<int>(i) == src2;
+            if (shownBuffer && !h.depth && own[i] && !exact)
+            {
+                interp.kept.push_back({b->frame, t, h.live, own[i],
+                                       heldShape(h.width * scaleX, h.height * scaleY, heldFormat(h), false)});
+                if (interp.kept.size() > Interp::kKept)
+                {
+                    interp.free[interp.kept.front().shape].push_back(interp.kept.front().tex);
+                    interp.kept.pop_front();
+                }
+                continue;
+            }
             giveHeldTexture(own[i], h.width * scaleX, h.height * scaleY, heldFormat(h), h.depth);
         }
         for (const auto &[tex, shape] : copies)
@@ -8445,6 +8550,7 @@ struct GSGpuBackend::Impl
                   << " replaced=" << s.replacedPrimitives << " (by object " << s.replacedByObject << ", objects "
                   << objTags.size() << ")" << " repl-upload=" << s.replacementBytes
                   << " repl-gpu=" << replTextures.size() << "/" << (replGpuBytes >> 10) << "KB"
+                  << " repl-decode=" << s.replacementDecoded << "/" << (s.replacementDecodeNanoseconds / 1000) << "us"
                   << " pack=" << s.packLookups << "/" << s.packHashes << " (lookups / hashes) " << (s.packNanoseconds / 1000) << "us"
                   << " targets=" << targets.size() << " textures=" << textures.size() << " native=" << s.nativeDraws
                   << "/" << s.nativeVertices << "v declined=" << s.nativeDeclined << " fog=" << s.fogPasses << " fxaa=" << s.fxaaPasses
@@ -8775,9 +8881,27 @@ zx::gs_interpolate::Skip GSGpuBackend::PresentBetween(uint64_t from, uint64_t to
     m_impl->settleFog();
     if (!m_impl->ok)
         return zx::gs_interpolate::Skip::NoPair;
-    const zx::gs_interpolate::Skip why = m_impl->presentBetween(from, to, t, out);
-    if (why != zx::gs_interpolate::Skip::kCount)
-        m_impl->countSkip(why);
+    using zx::gs_interpolate::Skip;
+    const Skip why = m_impl->presentBetween(from, to, t, out);
+    Impl::Interp &in = m_impl->interp;
+    if (why == Skip::kCount)
+    {
+        in.lastFrom = from;
+        in.lastTo = to;
+        in.lastT = t;
+        in.lastOut = out;
+        return why;
+    }
+    m_impl->countSkip(why);
+    // No picture made for a pair that has had one (the older frame no longer held: the window a frame behind;
+    // a frame not replayable; the last picture still on the GPU): that picture again, with the reason. The frame
+    // as it is would be a step back from it, a repeated picture is not.
+    if ((why == Skip::NoPair || why == Skip::Unreplayable || why == Skip::Budget) && in.lastOut.texture &&
+        in.lastFrom == from && in.lastTo == to && in.lastT <= t)
+    {
+        out = in.lastOut;
+        ++in.again;
+    }
     return why;
 }
 
@@ -8800,6 +8924,8 @@ std::string GSGpuBackend::InterpolationReport()
     line += " | draws";
     for (size_t i = 0; i < static_cast<size_t>(gi::Draw::kCount); ++i)
         line += std::string(" ") + gi::drawName(static_cast<gi::Draw>(i)) + "=" + std::to_string(in.draws[i]);
+    line += " | by the camera alone=" + std::to_string(in.cameraOnly) + " from the picture before=" + std::to_string(in.chained) +
+            " shown again=" + std::to_string(in.again);
     if (in.gpuTimed)
     {
         char buf[160];

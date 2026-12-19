@@ -56,6 +56,9 @@ namespace ps2_host
     // quitting. Where the app has no menu (setMenuAvailable not called: a
     // single-game app, the runner) it is requestQuit().
     void requestExitToMenu();
+    // Android's own answer to its Back key, where the app has none: the app
+    // goes to the background as it is (window thread). Nothing elsewhere.
+    void leaveToSystem();
     // A requestExitToMenu since the last clearExitToMenu (any thread).
     bool exitToMenuRequested();
     void clearExitToMenu();
@@ -95,6 +98,11 @@ namespace ps2_host
         bool touched = false;    // a finger touched or moved since the previous pumpEvents (the mouse
                                  // events SDL makes of it come too; the menu's hint hides on touch)
         bool focused = true;
+        // Android's Back (its key or gesture) went down since the previous
+        // pumpEvents. `pressed` has Escape for it too, which every page of
+        // the app's own takes; a running game's pad takes it apart
+        // (ps2_host_input::backPadButton).
+        bool back = false;
         // Files and folders dropped on the window since the previous
         // pumpEvents (UTF-8 paths), in the order dropped.
         std::vector<std::string> dropped;

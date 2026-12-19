@@ -7,7 +7,8 @@ ZX_GS_DUMP_FRAME=<host frame> [ZX_GS_DUMP_COUNT=n]` (format in
 ```sh
 zx-gsreplay <trace.gsr> <out-prefix> [first-frame] [--no-png] [--hash]
              [--picture-hash] [--dump-vram] [--time] [--repeat n]
-             [--gpu [--scale n] [--compare] [--between a,b,...]]
+             [--gpu [--scale n] [--compare] [--between a,b,...] [--truth]]
+             [--last n]
 ```
 
 `--gpu` replays on the SDL_GPU hardware renderer instead (headless, PNGs at
@@ -16,6 +17,12 @@ the internal resolution, `--scale n` for n times the GS resolution);
 and largest per-channel difference and writes `<out-prefix>-<n>-cmp.png`
 (CPU | GPU | difference x4). `--between` (with `--gpu`) also makes frame interpolation's
 pictures between frames ("Frame interpolation" there). See `docs/GPU_BACKEND.md`.
+`--truth` (implies `--gpu`) measures them against real frames: for each frame n the picture half way between
+frames n - 1 and n + 1 is compared with frame n itself, as are the two held frames and their blend (per frame and
+in a `truth:` line at the end: the mean difference and the share of pixels over 16 for each; `harsh`: pixels the
+picture between has farther from the real frame than both held frames are; `stuck`: pixels it has as the newer
+frame where the real one differs). With PNGs it writes `<out-prefix>-<n>-truth.png`: real | between |
+difference x4 | mask (white harsh, red stuck). `--last n` ends the replay after frame n.
 
 Any change to the GS CPU backend must keep the output identical. Before the
 change, record a reference with the old build; after it, check:

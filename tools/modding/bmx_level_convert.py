@@ -85,9 +85,10 @@ def bmx_globals_tags(g):
     """BMX XXX's Globals record (games/bmx/game/level_globals.cpp: words at 0 the ambient colour, 8 the fog colour;
     floats at 12 the fog depth, 16 the far clip; the word at 4, DM2's clear colour, is not read: BMX XXX clears to
     black), 20 bytes as every stock level's, the fog's alpha in each colour's fourth byte as the stock levels have
-    it. The fog ends at the far clip and starts its depth before it (initActionCameras)."""
+    it. The fog ends at the far clip and starts its depth before it (initActionCameras): a fog that ends nearer (AI's)
+    keeps its start and reaches the far clip, so the level past its end is not cut off."""
     return struct.pack("<4B4B4Bff", *g.light, g.fog_alpha, *g.clear, g.fog_alpha, *g.fog, g.fog_alpha,
-                       g.fog_end - g.fog_start, g.fog_end)
+                       g.far_clip - g.fog_start, g.far_clip)
 
 
 # BMX XXX's sky, AI's form (ZGE4 as ZGE3): the panorama part's render class 3 (each stock level's one panorama,
@@ -95,9 +96,11 @@ def bmx_globals_tags(g):
 # planes after the scene, over the sky, each at the fog colour's alpha byte (As/0x80) with the colour at half its
 # bytes, so the stock challenge levels' 0x1C leaves 14% of the sky (freeplay3's GS traces: the converted park's sky
 # a flat (96, 113, 131), half the horizon colour); the stock competition levels' alpha 0 (CMP_RMPG, CMP_ROOT) draws
-# none, and the sky is the picture. The far clip 360 m, the fog's depth 120 before it as AI's 240 to 360.
+# none, and the sky is the picture. The far clip 360 m, the fog's depth 120 before it as AI's 240 to 360; a level with
+# fog of its own (an AI level's #globals) keeps it, its far clip up to 600 m (CHL_MNCO's).
 BMX_SKY = C.SkyForm(part_flags=C.PART_FLAGS_SKY, instance_flags=C.INSTANCE_FLAGS_DECORATION | C.INSTANCE_FLAG_SKY,
-                    fog_alpha=0, fog_start=240.0, fog_end=360.0, far_clip=360.0, tags=bmx_globals_tags)
+                    fog_alpha=0, fog_start=240.0, fog_end=360.0, far_clip=360.0, tags=bmx_globals_tags,
+                    fog_far=(360.0, 600.0))
 
 
 def objectives_file():
@@ -176,15 +179,18 @@ class BmxConverter(C.Converter):
         # (the base's numbered id is not used: BMX XXX's ids are name hashes)
         object_id = self.unique_id(piece.name)
         part_id = self.unique_id(piece.name + "_part")
-        surfaces = sorted({s for s, _, _, _ in piece.faces})
+        surfaces = self.surfaces_of(piece)
         local = {s: i for i, s in enumerate(surfaces)}
-        faces = [W.Face.make(local[s], a, b, c, collides=piece.collides, two_sided=self.surfaces[s].faces_two_sided or self.surfaces[s].two_sided) for s, a, b, c in piece.faces]
+        faces = [W.Face.make(local[s], a, b, c, collides=piece.collides and not self.surfaces[s].loose, two_sided=self.surfaces[s].faces_two_sided or self.surfaces[s].two_sided) for s, a, b, c in piece.faces]
         groups = []
         for s in surfaces:
             groups += C.pack_strips(local[s], C.stripify([(a, b, c) for ss, a, b, c in piece.faces if ss == s]))
         if len(piece.positions) > C.VERTICES_PER_PART:
             raise ValueError("%s: %d vertices in one part" % (piece.name, len(piece.positions)))
-        face_normals = [struct.pack("<3f", *C.face_normal(piece.positions[a], piece.positions[b], piece.positions[c])) for _, a, b, c in piece.faces]
+        # (the collision's, which a piece that does not collide has none of: one for all its faces, as every stock part has the
+        # stream, and a table of one entry is what it costs)
+        face_normals = [struct.pack("<3f", *(C.face_normal(piece.positions[a], piece.positions[b], piece.positions[c]) if piece.collides
+                                             else (0.0, -1.0, 0.0))) for _, a, b, c in piece.faces]
         part = B.BmxPart(part_id, [tuple(p) for p in piece.positions], faces, groups,
                          normals=W.IndexedStream.make([struct.pack("<3f", *n) for n in piece.normals]),
                          colours=W.IndexedStream.make([struct.pack("<4B", *c) for c in piece.colours]),
@@ -199,7 +205,7 @@ class BmxConverter(C.Converter):
                                          [used.index(k) if k[0] or k[2] else None for k in kinds])
         mats = []
         for s in surfaces:
-            m = C.mati(self.surfaces[s].name, self.surfaces[s].texture, self.surfaces[s].two_sided, self.surfaces[s].layer)
+            m = C.mati(self.surfaces[s].name, self.surfaces[s].texture, self.surfaces[s].two_sided, self.surfaces[s].layer, self.surfaces[s].decal)
             data = bytearray(m.data)
             data[MATI_SOUND] = self.surfaces[s].sound
             mats.append(Chunk(b"MATI", bytes(data)))
@@ -225,9 +231,11 @@ class BmxConverter(C.Converter):
                 continue
             obj = objects[inst.geometry_id]
             part = obj.parts[0][0]
-            world = [tuple(a + b for a, b in zip(L.quat_rotate(inst.rotation, p), inst.position)) for p in part.positions]
+            world = [inst.world(p) for p in part.positions]
             records, index_of, indices = [], {}, [None] * (3 * len(part.faces))
             for f, face in enumerate(part.faces):
+                if not face.flags & W.Face.COLLIDES:
+                    continue
                 for k in range(3):
                     a, b = world[face.vertices[k]], world[face.vertices[(k + 1) % 3]]
                     mark = next((m for m in index.near(a) if C.on_segment(a, m) and C.on_segment(b, m)), None)

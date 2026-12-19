@@ -2411,6 +2411,12 @@ void register_readable_tests()
             const std::string command = std::string("\"") + ZX_FNCHECK_EXE + "\" --self-test-stops";
             t.Equals(std::system(command.c_str()), 0, "zx-fncheck --self-test-stops");
         });
+
+        tc.Run("zx-fncheck replays a recorded inner call of a recursion to its own return, not to an inner one", [](TestCase &t)
+        {
+            const std::string command = std::string("\"") + ZX_FNCHECK_EXE + "\" --self-test-recursion";
+            t.Equals(std::system(command.c_str()), 0, "zx-fncheck --self-test-recursion");
+        });
 #endif
 
         tc.Run("fncheck records what a callee reads of its caller's frame, kept or not", [](TestCase &t)

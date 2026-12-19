@@ -138,6 +138,11 @@ namespace bmx_xxx::exit_menu
     // scripts sending EXIT TO COLLECTION to pcExitToCollection; false (and
     // the text as it was) if the script is not the expected one.
     bool patchMainMenu(std::string &text);
+    // UILIB.ZAL's UI_overlay script with a way back in the pause menu: its
+    // Triangle is the menu's first line, CONTINUE, whatever line is chosen
+    // (the game's menu has none). Android's, for its Back key; false (and
+    // the text as it was) if the script is not the expected one.
+    bool patchPauseBack(std::string &text);
     // EXIT TO COLLECTION added to a menu's Items text (lines between \n
     // escapes, NUL-terminated, in a buffer of size bytes): its line index,
     // or -1 if it does not fit.

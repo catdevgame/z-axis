@@ -16,9 +16,15 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Windows front end: the game files sit next to the executable, messages are
@@ -311,6 +317,228 @@ namespace zx_app::platform
             const DWM_WINDOW_CORNER_PREFERENCE corners = rounded ? DWMWCP_DEFAULT : DWMWCP_DONOTROUND;
             DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
         }
+
+        // ---- the display watch ---------------------------------------------------
+        // A full-screen start at a fixed refresh (Variable Refresh off) can stop for good a few refreshes in:
+        // Direct3D's queue stops behind a picture the window presented, that picture's fence never comes, and the
+        // window thread waits for it without limit and without taking window messages inside SDL (SDL 3.4's
+        // D3D12_WaitForFences in the swapchain acquire, holding the lock every submit takes, so the GS worker
+        // stops at that lock). What holds the queue is outside the process: no wait of ours moved elsewhere ends
+        // it, only its place changes. Seen on a GeForce RTX 3070 Ti with one 75 Hz display as the only display
+        // (not with a second, 144 Hz one as the primary), from 1 start in 30 to more than half, never in a window.
+        // Windows ends it when it takes the window for one that does not answer and puts its ghost in its place,
+        // which needs 5 s without a message taken and something that asks (IsHungAppWindow). The window taken
+        // off the screen by the compositor for a moment (cloaked) ends it as well, at once.
+        // So this thread watches the window loop's waits on the display (ps2_host::setDisplayWaitHooks). One that
+        // has lasted kStallMs with the window shown over its whole display gets the window cloaked for 50 ms, at
+        // most once in kCloakApartMs (a wait that long which is no stall, a display asleep or a frame that takes
+        // half a second, must not blink the picture again and again); one that still goes on kHungCheckMs after it
+        // began, in a window too, gets Windows' own check. Each is logged with whether the wait ended.
+        // ZX_DISPLAY_WATCH=off: no watch. ZX_DISPLAY_WATCH_MS=<n>: n ms instead of kStallMs and no time between
+        // two cloaks (1: the cloak about once a second with no stall, to see that the picture's rate stays).
+        // ZX_DISPLAY_WATCH_LOG=<n>: every n s, how long the window loop's waits on the display were so far.
+        constexpr long kStallMs = 500;
+        constexpr ULONGLONG kCloakApartMs = 10000;
+        constexpr ULONGLONG kHungCheckMs = 5300;
+        // The waits counted by length: under each of these, and the rest.
+        constexpr int kWaitLengths = 7;
+        constexpr long long kWaitUnderUs[kWaitLengths] = {2000, 8000, 20000, 50000, 100000, 250000, 500000};
+
+        std::atomic<ULONGLONG> g_displayWaitSince{0}; // GetTickCount64 when the window loop's wait began; 0: none
+        std::atomic<uint32_t> g_displayWaits{0};      // the waits begun
+        std::atomic<HWND> g_watchedWindow{nullptr};
+        std::atomic<uint64_t> g_waitCounts[kWaitLengths + 1];
+        std::atomic<long long> g_waitLongestUs{0};
+        bool g_displayWatchStarted = false;
+        // The window thread's: the wait's begin, and the window the watch was last told.
+        LARGE_INTEGER g_waitBegan{};
+        SDL_Window *g_watchedSdlWindow = nullptr;
+
+        void displayWaitBegin()
+        {
+            // (a game window made again is watched from its first wait)
+            if (SDL_Window *sdl = ps2_host::sdlWindow(); sdl != g_watchedSdlWindow)
+            {
+                g_watchedSdlWindow = sdl;
+                g_watchedWindow.store(gameWindow());
+            }
+            QueryPerformanceCounter(&g_waitBegan);
+            g_displayWaits.fetch_add(1, std::memory_order_relaxed);
+            g_displayWaitSince.store(GetTickCount64(), std::memory_order_release);
+        }
+
+        void displayWaitEnd()
+        {
+            g_displayWaitSince.store(0, std::memory_order_release);
+            static const long long perSecond = []
+            {
+                LARGE_INTEGER frequency{};
+                QueryPerformanceFrequency(&frequency);
+                return std::max<long long>(1, frequency.QuadPart);
+            }();
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            const long long us = (now.QuadPart - g_waitBegan.QuadPart) * 1000000 / perSecond;
+            int length = 0;
+            while (length < kWaitLengths && us >= kWaitUnderUs[length])
+                ++length;
+            g_waitCounts[length].fetch_add(1, std::memory_order_relaxed);
+            if (us > g_waitLongestUs.load(std::memory_order_relaxed))
+                g_waitLongestUs.store(us, std::memory_order_relaxed);
+        }
+
+        bool displayWaitGoesOn(uint32_t wait)
+        {
+            return g_displayWaitSince.load(std::memory_order_acquire) != 0 &&
+                   g_displayWaits.load(std::memory_order_relaxed) == wait;
+        }
+
+        // Whether the wait ended within ms.
+        bool displayWaitEnds(uint32_t wait, DWORD ms)
+        {
+            const ULONGLONG until = GetTickCount64() + ms;
+            while (displayWaitGoesOn(wait))
+            {
+                if (GetTickCount64() >= until)
+                    return false;
+                Sleep(5);
+            }
+            return true;
+        }
+
+        // Whether the window covers the whole display it is on (full screen or Borderless).
+        bool coversItsDisplay(HWND window)
+        {
+            RECT place{};
+            MONITORINFO monitor{};
+            monitor.cbSize = sizeof(monitor);
+            if (!GetWindowRect(window, &place) ||
+                !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+                return false;
+            const RECT &display = monitor.rcMonitor;
+            return place.left <= display.left && place.top <= display.top && place.right >= display.right &&
+                   place.bottom >= display.bottom;
+        }
+
+        bool setCloaked(HWND window, bool cloaked)
+        {
+            BOOL on = cloaked ? TRUE : FALSE;
+            const HRESULT result = DwmSetWindowAttribute(window, DWMWA_CLOAK, &on, sizeof(on));
+            if (FAILED(result))
+                std::fprintf(stderr, "[host] display watch: %s 0x%08lx\n", cloaked ? "cloak" : "uncloak",
+                             static_cast<unsigned long>(result));
+            return SUCCEEDED(result);
+        }
+
+        void logDisplayWaits()
+        {
+            uint64_t counts[kWaitLengths + 1];
+            uint64_t all = 0;
+            for (int i = 0; i <= kWaitLengths; ++i)
+                all += counts[i] = g_waitCounts[i].load(std::memory_order_relaxed);
+            std::fprintf(stderr,
+                         "[host] display waits: n=%llu under 2 ms %llu, 8 ms %llu, 20 ms %llu, 50 ms %llu, 100 ms %llu, "
+                         "250 ms %llu, 500 ms %llu, longer %llu; longest %.1f ms\n",
+                         static_cast<unsigned long long>(all), static_cast<unsigned long long>(counts[0]),
+                         static_cast<unsigned long long>(counts[1]), static_cast<unsigned long long>(counts[2]),
+                         static_cast<unsigned long long>(counts[3]), static_cast<unsigned long long>(counts[4]),
+                         static_cast<unsigned long long>(counts[5]), static_cast<unsigned long long>(counts[6]),
+                         static_cast<unsigned long long>(counts[7]),
+                         static_cast<double>(g_waitLongestUs.load(std::memory_order_relaxed)) / 1000.0);
+        }
+
+        void displayWatch(DWORD stallMs, ULONGLONG cloakApartMs, ULONGLONG logEveryMs)
+        {
+            uint32_t handled = 0;
+            bool any = false;
+            ULONGLONG last = 0;
+            ULONGLONG lastCloak = 0;
+            ULONGLONG nextLog = GetTickCount64() + logEveryMs;
+            HWND uncloakOwed = nullptr; // a window whose uncloak failed: asked again until it takes
+            for (;;)
+            {
+                Sleep(50);
+                if (uncloakOwed && (!IsWindow(uncloakOwed) || setCloaked(uncloakOwed, false)))
+                    uncloakOwed = nullptr;
+                if (logEveryMs && GetTickCount64() >= nextLog)
+                {
+                    nextLog += logEveryMs;
+                    logDisplayWaits();
+                }
+                const uint32_t wait = g_displayWaits.load(std::memory_order_relaxed);
+                const ULONGLONG since = g_displayWaitSince.load(std::memory_order_acquire);
+                if (!since || g_displayWaits.load(std::memory_order_relaxed) != wait || (any && handled == wait))
+                    continue;
+                const ULONGLONG now = GetTickCount64();
+                // (one wait is dealt with once, and no two within a second)
+                if (now - since < stallMs || now - last < 1000)
+                    continue;
+                const HWND window = g_watchedWindow.load();
+                if (!window || !IsWindow(window) || !IsWindowVisible(window) || IsIconic(window))
+                    continue;
+                handled = wait;
+                any = true;
+                const bool covers = coversItsDisplay(window);
+                const bool cloak = covers && (lastCloak == 0 || now - lastCloak >= cloakApartMs);
+                std::fprintf(stderr, "[host] display watch: the window loop has waited %llu ms on the display%s\n",
+                             static_cast<unsigned long long>(now - since),
+                             cloak ? "" : covers ? " (no cloak: one a moment ago)" : " (no cloak: in a window)");
+                bool ended = false;
+                if (cloak)
+                {
+                    setCloaked(window, true);
+                    Sleep(50);
+                    if (!setCloaked(window, false))
+                        uncloakOwed = window;
+                    lastCloak = GetTickCount64();
+                    ended = displayWaitEnds(wait, 400);
+                    std::fprintf(stderr, "[host] display watch: %s %llu ms after it began, after the cloak\n",
+                                 ended ? "the wait ended" : "still waiting",
+                                 static_cast<unsigned long long>(GetTickCount64() - since));
+                }
+                if (!ended)
+                {
+                    // (Windows takes a window for one that does not answer 5 s after its last message taken)
+                    while (displayWaitGoesOn(wait) && GetTickCount64() - since < kHungCheckMs)
+                    {
+                        Sleep(20);
+                        if (uncloakOwed && setCloaked(uncloakOwed, false))
+                            uncloakOwed = nullptr;
+                    }
+                    if (displayWaitGoesOn(wait))
+                    {
+                        const BOOL hung = IsHungAppWindow(window);
+                        ended = displayWaitEnds(wait, 1500);
+                        std::fprintf(stderr,
+                                     "[host] display watch: %s %llu ms after it began, after Windows' check (%d)\n",
+                                     ended ? "the wait ended" : "still waiting",
+                                     static_cast<unsigned long long>(GetTickCount64() - since), hung ? 1 : 0);
+                    }
+                }
+                last = GetTickCount64();
+            }
+        }
+
+        // The thread lives as long as the process: it sleeps 50 ms at a time, reads the counters above and calls
+        // Windows only with a window handle it has just checked (IsWindow).
+        void startDisplayWatch()
+        {
+            if (g_displayWatchStarted)
+                return;
+            g_displayWatchStarted = true;
+            const char *asked = std::getenv("ZX_DISPLAY_WATCH");
+            if (asked && (std::strcmp(asked, "off") == 0 || std::strcmp(asked, "0") == 0))
+                return;
+            const char *ms = std::getenv("ZX_DISPLAY_WATCH_MS");
+            const long stallMs = std::clamp(ms && ms[0] ? std::strtol(ms, nullptr, 10) : kStallMs, 1L, 60000L);
+            const char *every = std::getenv("ZX_DISPLAY_WATCH_LOG");
+            const long logSeconds = std::clamp(every && every[0] ? std::strtol(every, nullptr, 10) : 0L, 0L, 3600L);
+            ps2_host::setDisplayWaitHooks({&displayWaitBegin, &displayWaitEnd});
+            std::thread(displayWatch, static_cast<DWORD>(stallMs), ms && ms[0] ? 0ULL : kCloakApartMs,
+                        static_cast<ULONGLONG>(logSeconds) * 1000ULL)
+                .detach();
+            std::fprintf(stderr, "[host] display watch: on, a wait of %ld ms\n", stallMs);
+        }
     }
 
     std::filesystem::path resourceFolder(const char *argv0)
@@ -349,6 +577,8 @@ namespace zx_app::platform
     void installMenus(const MenuActions &actions)
     {
         const HWND window = gameWindow();
+        if (window)
+            startDisplayWatch();
         if (!window || g_windowProcedure)
             return;
         g_actions = std::make_unique<MenuActions>(actions);

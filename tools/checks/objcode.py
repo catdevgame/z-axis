@@ -16,6 +16,9 @@ Where an assembler can resolve a reference without a relocation, the reference i
 reference to a local symbol of the same section (a static function in .text without -ffunction-sections), so every
 atom of a section of more than one atom refers to every local atom of that section (unclear is in). Mach-O with
 subsections_via_symbols keeps every reference between atoms (the linker moves and drops atoms one by one).
+That reference is one per atom, ('s', the section's list of local atoms: Obj.locals), not one per pair: held pair by
+pair, a section of N atoms, L of them local, took N x L references, and the Linux worker's ee/fncheck.cpp.o alone
+several GB of the replay's parent (two AI replays killed there for memory, 2026-11-23: 14.2 GB before any chunk).
 """
 import bisect
 import hashlib
@@ -44,12 +47,15 @@ class Obj:
 
     atoms: [(section, names, digest, local)]: names a tuple (the atom's symbols, () for one with none), local True when
     no name of it is visible to other objects. refs: [set of references] per atom: ('g', NAME) a global symbol (defined
-    here or not: the link resolves it), ('a', INDEX) an atom of this object. defined: {NAME: [INDEX]} of this object's
-    global symbols (weak ones in weak too). inits: atoms the program's start runs (static initializers' pointers)."""
+    here or not: the link resolves it), ('a', INDEX) an atom of this object, ('s', K) every atom of locals[K] (the
+    local atoms of the atom's own section, where the assembler may have resolved a reference to any of them). defined:
+    {NAME: [INDEX]} of this object's global symbols (weak ones in weak too). inits: atoms the program's start runs
+    (static initializers' pointers)."""
 
     def __init__(self):
         self.atoms = []
         self.refs = []
+        self.locals = []
         self.defined = {}
         self.weak = set()
         self.inits = []
@@ -58,7 +64,7 @@ class Obj:
     def to_json(self):
         return {'format': self.format, 'atoms': [[s, list(n), d, l] for s, n, d, l in self.atoms],
                 'refs': [sorted([k, v] for k, v in r) for r in self.refs], 'defined': self.defined,
-                'weak': sorted(self.weak), 'inits': self.inits}
+                'weak': sorted(self.weak), 'inits': self.inits, 'locals': [list(l) for l in self.locals]}
 
     @classmethod
     def from_json(cls, j):
@@ -69,6 +75,7 @@ class Obj:
         o.defined = {k: list(v) for k, v in j['defined'].items()}
         o.weak = set(j['weak'])
         o.inits = list(j['inits'])
+        o.locals = [tuple(l) for l in j.get('locals', [])]
         return o
 
 
@@ -177,9 +184,12 @@ class _Builder:
             for si, spans in where.items():
                 if len(spans) < 2:
                     continue
-                local = [idx for _, _, idx in spans if o.atoms[idx][3]]
+                local = tuple(idx for _, _, idx in spans if o.atoms[idx][3])
+                if not local:
+                    continue
+                o.locals.append(local)
                 for _, _, idx in spans:
-                    o.refs[idx].update(('a', t) for t in local if t != idx)
+                    o.refs[idx].add(('s', len(o.locals) - 1))
         for si, spans in where.items():
             s = self.sections[si]
             for b, e, idx in spans:
@@ -463,12 +473,21 @@ class Program:
                     one.setdefault(objs[oi][1].atoms[ai][2], (oi, ai))
                 self.by_name[name] = sorted(one.values())
 
-    def refs(self, node):
+    def refs(self, node, taken=None):
+        """The nodes node refers to. taken (a walk's own set): a section's local atoms are given once a walk, to the
+        first of its atoms that asks (the others would name the same atoms again, each already taken or waiting)."""
         oi, ai = node
+        o = self.objs[oi][1]
         out = []
-        for kind, v in self.objs[oi][1].refs[ai]:
+        for kind, v in o.refs[ai]:
             if kind == 'a':
                 out.append((oi, v))
+            elif kind == 's':
+                if taken is not None:
+                    if (oi, v) in taken:
+                        continue
+                    taken.add((oi, v))
+                out.extend((oi, t) for t in o.locals[v] if t != ai)
             else:
                 out.extend(self.by_name.get(v) or [('ext', v)])
         return out
@@ -487,7 +506,7 @@ class Program:
     def walk(self, roots, stop=lambda node: False, content=lambda node: True):
         """The nodes reachable from roots: stop(node) ends a path there (the node not taken), content(node) says
         whether a taken node's digest is in the result. Returns (taken nodes, their labels sorted)."""
-        seen, todo, labels = set(), list(roots), []
+        seen, todo, labels, taken = set(), list(roots), [], set()
         while todo:
             node = todo.pop()
             if node in seen:
@@ -500,7 +519,7 @@ class Program:
                 continue
             if content(node):
                 labels.append(self.label(node))
-            todo.extend(n for n in self.refs(node) if n not in seen)
+            todo.extend(n for n in self.refs(node, taken) if n not in seen)
         return seen, sorted(set(labels))
 
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <memory>
 #include <mutex>
@@ -72,5 +73,41 @@ namespace zx::ftrace
         const bool ok = std::fwrite(g_events.get(), sizeof(Event), n, f) == n;
         std::fclose(f);
         return ok;
+    }
+
+    namespace
+    {
+        // ZX_FTRACE=<file>: the trace without the control channel, for what
+        // happens before a game's first vsync (a cold start) and for runs that
+        // are stopped by their PID: it starts ZX_FTRACE_FROM seconds after the
+        // process does (0: with it) and is written ZX_FTRACE_SECS seconds
+        // later (60), by a thread of its own.
+        struct FromEnvironment
+        {
+            FromEnvironment()
+            {
+                const char *file = std::getenv("ZX_FTRACE");
+                if (!file || !*file)
+                    return;
+                const char *fromText = std::getenv("ZX_FTRACE_FROM");
+                const char *secsText = std::getenv("ZX_FTRACE_SECS");
+                const double from = fromText ? std::atof(fromText) : 0.0;
+                const double secs = secsText && std::atof(secsText) > 0.0 ? std::atof(secsText) : 60.0;
+                if (from <= 0.0)
+                    start();
+                std::thread([path = std::string(file), from, secs]()
+                            {
+                                if (from > 0.0)
+                                {
+                                    std::this_thread::sleep_for(std::chrono::duration<double>(from));
+                                    start();
+                                }
+                                std::this_thread::sleep_for(std::chrono::duration<double>(secs));
+                                const bool ok = stop(path);
+                                std::fprintf(stderr, "[ftrace] %s: %s\n", path.c_str(), ok ? "written" : "not written");
+                            })
+                    .detach();
+            }
+        } g_fromEnvironment;
     }
 }

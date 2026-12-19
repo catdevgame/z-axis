@@ -1,5 +1,7 @@
 // A level's instances, scene points, scene file and DM2's texture library
 // (collection/levels/scene.h).
+#include "collection/levels/rounding.h"
+
 #include "collection/levels/scene.h"
 
 #include <algorithm>
@@ -75,6 +77,31 @@ namespace zx::app::levels
             w.u32(region);
         w.text(name, 32);
         return w.take();
+    }
+
+    Vec3 Instance::world(const Vec3 &p) const
+    {
+        const Vec3 turned = flags & kMirrored ? quatRotate(mirrorTurn(rotation), mirror(p)) : quatRotate(rotation, p);
+        return {turned[0] + position[0], turned[1] + position[1], turned[2] + position[2]};
+    }
+
+    void Instance::setMirrored(const GeoHeader &object)
+    {
+        rotation = mirrorTurn(rotation);
+        flags |= kMirrored;
+        bool first = true;
+        for (double x : {object.boundsMin[0], object.boundsMax[0]})
+            for (double y : {object.boundsMin[1], object.boundsMax[1]})
+                for (double z : {object.boundsMin[2], object.boundsMax[2]})
+                {
+                    const Vec3 corner = world({x, y, z});
+                    for (size_t a = 0; a < 3; ++a)
+                    {
+                        worldMin[a] = first ? corner[a] : std::min(worldMin[a], corner[a]);
+                        worldMax[a] = first ? corner[a] : std::max(worldMax[a], corner[a]);
+                    }
+                    first = false;
+                }
     }
 
     Instance Instance::make(const std::string &name, const GeoHeader &object, const Vec3 &position, const Quat &rotation,

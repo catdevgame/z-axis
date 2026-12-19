@@ -13,6 +13,12 @@ a modder can open a stock level in Blender, change it and convert it back.
                                               kinds, spawn and sky
 
 What the model holds (the converters' tags, ai_level_convert.py's docstring):
+                What is drawn is the part's strip groups, as in the games: a collidable face in no strip goes in a
+                #hidden mesh of its own, and what is drawn and does not collide (shadows, decals: mostly a strip's triangles
+                with no face) goes with its ground under materials tagged #nocollide, drawn after it as in the games.
+                Both in the order the strips draw them. A material with the MATI's flag 0x400 (AI's and BMX XXX's) is tagged
+                #decal. BMX XXX's objective objects (GOAL_TYPES: pickups, checkpoints, what riders carry) are left out.
+                A mirrored instance (TGIH 0x400) is a node tagged #mirrored: its mesh mirrored in x, then the node's turn.
   objects       every placed object, one glTF mesh per object, one node per instance at the instance's world
                 transform (its parents composed). An object whose drawn part (the part with a TGLO) is not its
                 collision part (the part its tree names, else its last: what the engines' query takes) gives two
@@ -42,6 +48,10 @@ What the model holds (the converters' tags, ai_level_convert.py's docstring):
   cameras       the DAT's "CameraPos" points named "idle" (BMX XXX's idle cameras; DM2's level camera points) in
                 their index order as #camera nodes, #fov=N from the first tag byte; the eye where the game puts it
                 (DM2's 5 m above its point).
+  globals       the DAT's Globals point as an empty #globals node: the clear colour the game shows (BMX XXX's always
+                black) and the fog it draws (colour, alpha, start, end, far clip in metres; none for DM2, whose camera
+                draws no fog planes, and for an alpha of 0). An AI level with no such point has the game's defaults
+                (games/aggressive/camera.cpp applyLevelCameraSettings).
   props         an object of the DynamicsObject type with its ZDYN definition (the DDEF its name hash) is a
                 #dynamics node; its mesh's extras "dynamics" carry the definition's other chunks, the class data
                 after the type word and the instance's tags (ai_level_convert.DynamicsDef): a trash can of
@@ -55,6 +65,7 @@ Python 3.8+, standard library only.
 import argparse
 import math
 import os
+import re
 import struct
 import sys
 from collections import Counter, defaultdict
@@ -70,6 +81,7 @@ import dm2_level_write as M  # noqa: E402
 import gltf_model as G  # noqa: E402
 
 KEY = (255, 0, 255)   # DM2's colour key (dm2_level_convert.py KEY)
+MIRRORED = 0x400      # a TGIH flag: the instance is mirrored
 
 
 class Game:
@@ -112,6 +124,9 @@ def to_gltf(p):
     return (float(p[0]), -float(p[1]), -float(p[2]))
 
 
+mirror, mirror_turn = W.mirror, W.mirror_turn
+
+
 def quat_to_gltf(q):
     return (float(q[0]), -float(q[1]), -float(q[2]), float(q[3]))
 
@@ -131,17 +146,23 @@ def decode_bmp(data, colour_key, with_alpha):
     """A texture level's BMP as (width, height, rows of (r, g, b, a), top row first): 4 and 8 bits (dm2_level's
     reader), 24 and 32 bits uncompressed. A TBMP is opaque (its palette's alpha is 0), DM2's magenta its key; a
     TZMP keeps its palette's alpha."""
+    if len(data) < 54 or data[:2] != b"BM":
+        raise ValueError("not a BMP")
     bpp = struct.unpack_from("<H", data, 28)[0]
     if bpp in (4, 8):
         w, h, rows = D.decode_bmp(data, opaque=not with_alpha)
     elif bpp in (24, 32):
         pixels = struct.unpack_from("<I", data, 10)[0]
         w, h = struct.unpack_from("<ii", data, 18)
+        if w < 0:
+            raise ValueError("a BMP %d wide" % w)
         stride = (w * bpp // 8 + 3) & ~3
         step = bpp // 8
         rows = []
         for y in range(abs(h)):
             at = pixels + (abs(h) - 1 - y if h > 0 else y) * stride
+            if w and at + step * (w - 1) + (4 if bpp == 32 and with_alpha else 3) > len(data):
+                raise ValueError("a BMP's pixels past its end")
             rows.append([(data[at + step * x + 2], data[at + step * x + 1], data[at + step * x],
                           data[at + step * x + 3] if bpp == 32 and with_alpha else 255) for x in range(w)])
         h = abs(h)
@@ -166,6 +187,46 @@ NAMED_POINTS = {L.name_hash(n): n for names in C.SCRIPT_SPAWNS.values() for n in
 CAMERA_LIFTS = {"ai": 0.0, "dm2": -5.0, "bmx": 0.0}
 
 
+# The object types that are a game's objectives, not its level: no goal of the source game runs in a converted map, so
+# nothing could pick them up or pass them, and BMX XXX itself hides the checkpoints until one asks for them. And its
+# FlockObj: the box a flock of birds starts from, which its init hides for good (games/bmx/level/flocks.cpp initFlock).
+GOAL_TYPES = {"ai": (), "dm2": (),
+              "bmx": tuple(struct.pack("<I", L.name_hash(n)) for n in ("Pickup", "CheckPoint", "Attach", "HumanAttach", "FlockObj"))}
+
+# What AI's scripts hide in its levels (collection/levels/hidden_objects.inc): (an object's name hash, the hash of the
+# part of it that is hidden, 0: all of it).
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "collection", "levels", "hidden_objects.inc"), encoding="utf-8") as _f:
+    HIDDEN_OBJECTS = [(L.name_hash(a), L.name_hash(b) if b else 0) for a, b in re.findall(r'^HIDDEN_OBJECT\("([^"]*)", "([^"]*)"\)', _f.read(), re.M)]
+
+# DM2's water: a WaterSurface's mesh is half blended and recoloured at every draw (games/dm2/level/water.cpp
+# waterDrawCheck: this colour, the texture moved with the view). A converted one keeps still, in that colour and blend.
+WATER_SURFACE = struct.pack("<I", L.name_hash("WaterSurface"))
+WATER_COLOUR = (0xF0, 0xF0, 0xFF, 0x80)
+
+# What AI's camera takes for a level with no Globals point (applyLevelCameraSettings; g_defaultFogColour 70707018).
+AI_DEFAULT_GLOBALS = ((0, 0, 0), ((0x70, 0x70, 0x70), 0x18, 170.0, 250.0, 1000.0))
+
+
+def level_globals(game, points):
+    """(the clear colour, the fog as (colour, alpha, start, end, far clip) or None) as the game shows the level: each
+    game's record is its converter's (ai_globals_tags, dm2_globals_tags, bmx_globals_tags); None without one."""
+    point = next((p for p in points if p.kind == W.GLOBALS and p.name == 0 and p.index == 0), None)
+    tags = (point.tags or b"") if point is not None else b""
+    if game == "ai":
+        if len(tags) < 28:
+            return AI_DEFAULT_GLOBALS
+        alpha, start, end, far = struct.unpack_from("<4f", tags, 12)
+        clear, fog = tuple(tags[4:7]), (tuple(tags[8:11]), int(alpha), start, end, far)
+    elif len(tags) < 20:
+        return None
+    elif game == "dm2":
+        return tuple(tags[4:7]), None
+    else:
+        depth, far = struct.unpack_from("<2f", tags, 12)
+        clear, fog = (0, 0, 0), (tuple(tags[8:11]), tags[11], far - depth, far, far)
+    return clear, fog if fog[1] > 0 else None
+
+
 def spawn_role(game, name):
     if name == W.PLAYER_ONE:
         return "PlayerOne"
@@ -186,9 +247,10 @@ class Export:
         self.builder = G.Builder()
         self.lines = []
         self.counts = Counter()
-        self.textures = {}         # texture id -> glTF texture index (None: not decodable)
+        self.textures = {}         # (texture id, region) -> glTF texture index (None: not decodable)
         self.materials = {}        # (texture id, tags) -> glTF material index
         self.library = {}
+        self.keyed_textures = set()  # DM2 TBMPs containing used magenta texels
 
     def say(self, text):
         self.lines.append(text)
@@ -204,20 +266,47 @@ class Export:
             tid = struct.unpack_from("<I", head, 0)[0]
             self.library[tid] = (W.c_string(head[0x14:0x34]), chunk.kids[1:])
 
-    def texture(self, tid):
-        if tid in self.textures:
-            return self.textures[tid]
+    def region(self, mati, tid):
+        """The part of its texture a material repeats, (x, y, width, height, the copy's width, its height), or None for all
+        of it. The GS's region repeat (WMS, WMT 3): texel (u & MINU) | MAXU. AI's and BMX XXX's walls, ropes and nets
+        share a texture that way. A part under 8 texels is repeated to 8 in its copy, the least a texture has."""
+        data = mati.data[self.game.mati_layer:self.game.mati_layer + 16]
+        if tid not in self.library or len(data) < 16:
+            return None
+        levels = self.library[tid][1]
+        if not levels or levels[0].tag not in (b"TBMP", b"TZMP") or len(levels[0].data) < 26:
+            return None
+        sides = [abs(v) for v in struct.unpack_from("<ii", levels[0].data, 18)]
+        words = struct.unpack("<4I", data)
+        out = []
+        for side, mode, mask, fix in ((sides[0], words[0] >> 10 & 3, words[0] >> 14 & 0x3FF, words[1] & 0x3FF),
+                                      (sides[1], words[0] >> 12 & 3, words[1] >> 10 & 0x3FF, words[1] >> 20 & 0x3FF)):
+            part = mode == 3 and mask & (mask + 1) == 0 and fix & mask == 0 and fix + mask < side
+            out.append((fix, mask + 1) if part else (0, side))
+        (x, w), (y, h) = out
+        return None if (w, h) == tuple(sides) else (x, y, w, h, max(w, 8), max(h, 8))
+
+    def texture(self, tid, region=None):
+        if (tid, region) in self.textures:
+            return self.textures[tid, region]
         name, levels = self.library[tid]
         index = None
         if levels and levels[0].tag in (b"TBMP", b"TZMP"):
             data = levels[0].data
-            size = struct.unpack_from("<I", data, 2)[0]
             try:
+                if len(data) < 6:
+                    raise ValueError("not a BMP")
+                size = struct.unpack_from("<I", data, 2)[0]
                 w, h, rows = decode_bmp(data[:size], self.game.colour_key, levels[0].tag == b"TZMP")
+                if self.game.colour_key and levels[0].tag == b"TBMP" and any(px[3] == 0 for row in rows for px in row):
+                    self.keyed_textures.add(tid)
+                if region is not None:
+                    x0, y0, rw, rh, cw, ch = region
+                    rows = [[rows[y0 + y % rh][x0 + x % rw] for x in range(cw)] for y in range(ch)]
                 index = self.builder.image(self.image_name(name or "tex%08x" % tid), rows)
             except ValueError as e:
                 self.say("texture %s: %s, left out" % (name, e))
-        self.textures[tid] = index
+        self.textures[tid, region] = index
         return index
 
     def image_name(self, name):
@@ -228,8 +317,8 @@ class Export:
             out, n = "%s_%d" % (base, n), n + 1
         return out
 
-    def material_layer(self, mati):
-        """(drawn on both sides, the first layer's 16 state bytes when it blends or tests alpha, else None)."""
+    def material_layer(self, mati, tid=None, water=False):
+        """(drawn on both sides, the first layer state when it blends/tests alpha or a DM2 keyed TBMP needs a cutout, else None)."""
         data = mati.data
         flags = int.from_bytes(data[:self.game.flags_size], "little")
         state = data[self.game.mati_layer:self.game.mati_layer + 16]
@@ -237,6 +326,21 @@ class Export:
             return bool(flags & 2), None
         words = struct.unpack("<4I", state)
         blends, tests = words[0] & 0x20, words[3] & (1 << 10)    # ABE; ATE (material_state.cpp kMatiFields)
+        if self.game.colour_key and tid is not None:
+            self.texture(tid)
+        if tid in self.keyed_textures and not tests:
+            # Preserve the rest of the layer; key alpha must pass a cutout test.
+            words = list(words)
+            words[3] = (words[3] & ~(0x3fff << 10)) | (1 << 10) | (6 << 11) | (0x40 << 14)
+            state = struct.pack("<4I", *words)
+            tests = True
+        if water:
+            # half blended: ABE, and ALPHA (source - frame) * FIX 0x40 + frame
+            words = list(struct.unpack("<4I", state))
+            words[0] |= 0x20
+            words[2] = (words[2] & ~(0x3F << 25)) | (1 << 27) | (2 << 29)
+            words[3] = (words[3] & ~0x3FF) | 1 | (0x40 << 2)
+            state, blends = struct.pack("<4I", *words), True
         return bool(flags & 2), (state if blends or tests else None)
 
     def material_texture(self, mati):
@@ -250,11 +354,11 @@ class Export:
             sound = self.game.sounds.get(data[self.game.mati_sound])
         return tid, sound
 
-    def material(self, tid, tags):
-        key = (tid, tags)
+    def material(self, tid, tags, region=None):
+        key = (tid, tags, region)
         if key in self.materials:
             return self.materials[key]
-        texture = self.texture(tid) if tid is not None else None
+        texture = self.texture(tid, region) if tid is not None else None
         base = self.library[tid][0] if tid is not None else "untextured"
         name = base + "".join("#" + t for t in tags)
         colour = (1.0, 1.0, 1.0, 1.0) if texture is not None else (0.5, 0.5, 0.5, 1.0)
@@ -292,51 +396,101 @@ class Export:
 
     # -- parts --
 
-    def mesh_of(self, name, part, table, faces, with_tags, extras=None):
-        """A glTF mesh of the part's faces (indices into part.faces): a primitive per material."""
+    def drawn_faces(self, part):
+        """What the games draw of a part, which is its strip groups and not its face list: (the faces a strip draws and
+        the strips' triangles with no face of their own, by index, these after the part's faces, in the order the
+        strips draw them; those triangles, as faces that do not collide). A face in no strip is collision nobody sees
+        (its flag 0x1000 is off), and AI's and BMX XXX's levels draw shadows, decals and halves of signs that have no
+        face. ZGE2's strips have no winding mark: a triangle of them counts as it stands. The order is kept: of two
+        faces in one place the later one shows, and a shadow darkens only what is there already."""
+        strips = {}
+        for group in part.groups:
+            entries = group.entries
+            for k in range(2, len(entries)):
+                if entries[k] & W.StripGroup.NO_TRIANGLE:
+                    continue
+                a, b, c = (e & W.StripGroup.VERTEX for e in entries[k - 2:k + 1])
+                if len({a, b, c}) < 3:
+                    continue
+                strips.setdefault((tuple(sorted((a, b, c))), group.submesh),
+                                  (b, a, c) if entries[k] & W.StripGroup.FLIPPED else (a, b, c))
+        faced = defaultdict(list)
+        for f, face in enumerate(part.faces):
+            key = (tuple(sorted(face.vertices)), face.material)
+            if key in strips:
+                faced[key].append(f)
+        order, loose = [], []
+        for key, corners in strips.items():
+            if key in faced:
+                order += faced[key]
+            else:
+                order.append(len(part.faces) + len(loose))
+                loose.append(W.Face(0x1300 | key[1], corners))
+        return order, loose
+
+    def mesh_of(self, name, part, table, faces, with_tags, extras=None, loose=(), water=False, unseen=False, solid=False):
+        """A glTF mesh of the part's faces (indices into part.faces, then into `loose`): a primitive per material."""
+        # (unseen: a #hidden mesh, only collision: its faces' kinds, tag words and sounds, and no texture, UVs, colours or
+        # normals, which nobody sees and which keep its corners apart)
+        all_faces = list(part.faces) + list(loose)
         count = len(part.positions)
-        normals = stream(part, "normals", count, 12, "<3f")
-        uvs = stream(part, "uvs", count, 8, "<2f")
-        colours = stream(part, "colours", count, 4, "<4B")
+        normals = None if unseen else stream(part, "normals", count, 12, "<3f")
+        uvs = None if unseen else stream(part, "uvs", count, 8, "<2f")
+        colours = None if unseen else [WATER_COLOUR] * count if water else stream(part, "colours", count, 4, "<4B")
         matis = [k for k in (table.kids if table is not None else []) if k.tag == b"MATI"]
         layers = [self.material_texture(m) for m in matis]
-        looks = [self.material_layer(m) for m in matis]
-        records = [None] * len(part.faces)
+        regions = [self.region(m, layers[k][0]) for k, m in enumerate(matis)]
+        decals = [self.game.name != "dm2" and bool(struct.unpack_from("<I", m.data)[0] & C.MATI_DECAL) for m in matis]
+        looks = [None] * len(matis)
+        records = [None] * len(all_faces)
         if with_tags and part.face_tags is not None:
             for f, index in enumerate(part.face_tags.indices[:len(part.faces)]):
                 if index is not None:
                     records[f] = part.face_tags.records[index]
         by_material = defaultdict(list)
         for f in faces:
-            face = part.faces[f]
+            face = all_faces[f]
             a, b, c = face.vertices
             if max(a, b, c) >= count or len({a, b, c}) < 3:
                 continue
             tid, sound = layers[face.material] if face.material < len(layers) else (None, None)
-            tags = self.surface_tags(records[f]) if with_tags else ()
+            # (a solid mesh's decals: drawn over it in the same object, after it, and not collided with)
+            over = solid and not face.flags & W.Face.COLLIDES
+            tags = ("nocollide",) if over else self.surface_tags(records[f]) if with_tags else ()
+            if face.material < len(looks) and looks[face.material] is None:
+                looks[face.material] = self.material_layer(matis[face.material], tid, water)
             both, state = looks[face.material] if face.material < len(looks) else (False, None)
             if both:
                 tags += ("2sided",)
             elif face.flags & W.Face.TWO_SIDED:
                 tags += ("2sided=collide",)
-            if state is not None:
+            if state is not None and not unseen:
                 tags += ("layer=" + state.hex(),)
+            if face.material < len(decals) and decals[face.material] and not unseen:
+                tags += ("decal",)
             if sound:
                 tags += (sound,)
-            by_material[self.material(tid, tags)].append(f)
+            region = regions[face.material] if face.material < len(regions) and not unseen else None
+            if unseen:
+                tid = None
+            by_material[self.material(tid, tags, region), tid, region].append(f)
         prims = []
-        for material, fs in by_material.items():
+        for (material, tid, region), fs in by_material.items():
+            sides = [abs(v) for v in struct.unpack_from("<ii", self.library[tid][1][0].data, 18)] if region is not None else None
             remap, positions, ns, us, cs, tris = {}, [], [], [], [], []
             for f in fs:
                 tri = []
-                for v in part.faces[f].vertices:
+                for v in all_faces[f].vertices:
                     if v not in remap:
                         remap[v] = len(positions)
                         positions.append(to_gltf(part.positions[v]))
                         if normals:
-                            ns.append(to_gltf(normals[v]))
+                            # (to two decimals, half a degree: a level is lit by its vertex colours, and the files
+                            # hold each different normal once)
+                            ns.append(to_gltf(tuple(round(c, 2) for c in normals[v])))
                         if uvs:
-                            us.append(uvs[v])
+                            u, w = uvs[v]
+                            us.append((u, w) if region is None else (u * sides[0] / region[4], w * sides[1] / region[5]))
                         cs.append(tuple(x / 128.0 for x in colours[v][:3]) + (colours[v][3] / 255.0,) if colours else (1.0, 1.0, 1.0, 1.0))
                     tri.append(remap[v])
                 tris.append(tuple(tri))
@@ -377,18 +531,50 @@ class Export:
             return (obj.type_data is not None and obj.type_data[:4] == struct.pack("<I", C.DYNAMICS_OBJECT)
                     and obj.header.name_hash in definitions)
 
+        def goal_object(inst):
+            """An object of GOAL_TYPES, or under one."""
+            for _ in range(17):
+                obj = objects.get(inst.geometry_id)
+                if obj is not None and obj.type_data is not None and obj.type_data[:4] in GOAL_TYPES[self.game.name]:
+                    return True
+                inst = by_id.get(inst.parent) if inst.parent else None
+                if inst is None:
+                    return False
+            return False
+
+        def hidden_object(inst):
+            """An object of HIDDEN_OBJECTS, or under one."""
+            names = []    # its own and what it is under, upwards
+            for _ in range(17):
+                names.append(L.name_hash(inst.name))
+                inst = by_id.get(inst.parent) if inst.parent else None
+                if inst is None:
+                    break
+            return any(whole in names if not part else any(n == part and whole in names[k:] for k, n in enumerate(names))
+                       for whole, part in HIDDEN_OBJECTS)
+
         def world_transform(inst):
-            position, rotation = tuple(inst.position), tuple(inst.rotation)
+            """(position, rotation, whether the mesh is mirrored in x first). A mirrored instance (MIRRORED) has its
+            matrix's world x negated (engine/zge/scene/geometry_nodes.cpp loadGeometryInstance): the mesh mirrored, then
+            mirror_turn of its rotation; what is under it is mirrored with it."""
+            def own(i):
+                return (mirror_turn(i.rotation) if i.flags & MIRRORED else tuple(i.rotation)), bool(i.flags & MIRRORED)
+            position = tuple(inst.position)
+            rotation, mirrored = own(inst)
             parent = by_id.get(inst.parent) if inst.parent else None
             for _ in range(16):
                 if parent is None:
                     break
-                position = tuple(a + b for a, b in zip(L.quat_rotate(parent.rotation, position), parent.position))
-                rotation = G.quat_multiply(tuple(parent.rotation), rotation)
+                turn, flips = own(parent)
+                if flips:
+                    position, rotation, mirrored = mirror(position), mirror_turn(rotation), not mirrored
+                position = tuple(a + b for a, b in zip(L.quat_rotate(turn, position), parent.position))
+                rotation = G.quat_multiply(turn, rotation)
                 parent = by_id.get(parent.parent) if parent.parent else None
-            return position, rotation
+            return position, rotation, mirrored
 
         meshes = {}      # (object id, role) -> mesh index or None
+        strips = {}      # id(part) -> drawn_faces of it
         edges = defaultdict(list)   # (grind word, sound) -> [(a, b)] in glTF axes
         placed = Counter()
         for inst in ins.instances:
@@ -402,44 +588,57 @@ class Export:
             if not shown and not collides:
                 self.counts["instances neither shown nor collidable (script objects, markers), left out"] += 1
                 continue
-            if inst.flags & 0x400:
-                self.counts["mirrored instances (flag 0x400) placed unmirrored"] += 1
+            if goal_object(inst):
+                self.counts["objective objects (pickups, checkpoints, what is carried) and their parts, left out"] += 1
+                continue
+            if self.game.name == "ai" and hidden_object(inst):
+                self.counts["objects the level's scripts hide from the start, left out"] += 1
+                continue
             drawn = next((p for p, lod, _ in obj.parts if lod is not None), obj.parts[0][0])
             drawn_table = next(t for p, _, t in obj.parts if p is drawn)
             hit = obj.collision_part() if collides else None
             hit_table = next((t for p, _, t in obj.parts if p is hit), None) if hit is not None else None
-            position, rotation = world_transform(inst)
+            position, rotation, mirrored = world_transform(inst)
+            if mirrored:
+                self.counts["mirrored instances (#mirrored)"] += 1
             node_name = inst.name or obj.header.name or "inst%08x" % inst.instance_id
             roles = []
+            if id(drawn) not in strips:
+                strips[id(drawn)] = self.drawn_faces(drawn)
+            every, loose = strips[id(drawn)]
             if is_prop(obj) and collides:
-                # a dynamics prop: its one part, every face (the body collides for it in the game)
-                roles.append(("dynamics", drawn, drawn_table, range(len(drawn.faces)), True))
+                # a dynamics prop: its one part, what it draws (the body collides for it in the game)
+                roles.append(("dynamics", drawn, drawn_table, every, True))
                 self.counts["dynamics props placed (#dynamics)"] += 1
             elif sky:
-                roles.append(("sky", drawn, drawn_table, range(len(drawn.faces)), False))
+                roles.append(("sky", drawn, drawn_table, every, False))
             elif hit is None or hit is not drawn:
                 if shown:
-                    roles.append(("deco", drawn, drawn_table, range(len(drawn.faces)), False))
+                    roles.append(("deco", drawn, drawn_table, every, False))
                 if hit is not None:
                     roles.append(("hidden", hit, hit_table, [f for f, face in enumerate(hit.faces) if face.flags & W.Face.COLLIDES], True))
             else:
                 solid = [f for f, face in enumerate(hit.faces) if face.flags & W.Face.COLLIDES]
-                loose = [f for f, face in enumerate(hit.faces) if not face.flags & W.Face.COLLIDES]
-                roles.append(("solid" if shown else "hidden", hit, hit_table, solid, True))
-                if loose and shown:
-                    roles.append(("deco", hit, hit_table, loose, False))
+                if shown:
+                    seen = set(every)
+                    ground = any(f in seen for f in solid)
+                    roles.append(("solid" if ground else "deco", hit, hit_table, every, ground))
+                    roles.append(("hidden", hit, hit_table, [f for f in solid if f not in seen], True))
+                else:
+                    roles.append(("hidden", hit, hit_table, solid, True))
             for role, part, table, faces, with_tags in roles:
                 key = (obj.header.id, role)
                 if key not in meshes:
                     meshes[key] = self.mesh_of(obj.header.name or "obj%08x" % obj.header.id, part, table, faces, with_tags,
-                                               object_extras(obj, inst)) if faces else None
+                                               object_extras(obj, inst), loose if part is drawn else (),
+                                               self.game.name == "dm2" and (obj.type_data or b"")[:4] == WATER_SURFACE, role == "hidden", role == "solid") if faces else None
                 if meshes[key] is None:
                     continue
                 tag = {"sky": "#sky", "deco": "#deco", "hidden": "#hidden", "solid": "", "dynamics": "#dynamics"}[role]
-                self.builder.node(node_name + tag, meshes[key], to_gltf(position), quat_to_gltf(rotation))
+                self.builder.node(node_name + tag + ("#mirrored" if mirrored else ""), meshes[key], to_gltf(position), quat_to_gltf(rotation))
                 placed[role] += 1
             if hit is not None:
-                self.grind_edges(hit, hit_table, position, rotation, edges)
+                self.grind_edges(hit, hit_table, position, rotation, edges, mirrored)
         for (word, sound, tag), segs in sorted(edges.items(), key=lambda kv: (kv[0][0], kv[0][1] or "", kv[0][2])):
             points, index, lines = [], {}, []
             for a, b in segs:
@@ -478,6 +677,14 @@ class Export:
             self.builder.node("Idle%d#camera#fov=%d" % (n + 1, fov), None, to_gltf(eye), quat_to_gltf(p.orientation))
         if cameras:
             self.say("idle cameras: %d" % len(cameras))
+        found = level_globals(self.game.name, dat.points)
+        if found is not None:
+            clear, fog = found
+            name = "Globals#globals#clear=%d,%d,%d" % clear
+            if fog is not None:
+                name += "#fog=%d,%d,%d#alpha=%d#start=%g#end=%g#far=%g" % (fog[0] + fog[1:])
+            self.builder.node(name, None, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+            self.say("clear colour and fog: " + name)
         self.say("%s: %d objects, %d instances: %s; %d faces, %d materials, %d textures, %d spawns%s" %
                  (self.name, len(geo.objects), len(ins.instances), ", ".join("%s %d" % kv for kv in sorted(placed.items())),
                   self.counts.pop("faces", 0), len(self.materials), sum(1 for t in self.textures.values() if t is not None), spawns,
@@ -486,10 +693,10 @@ class Export:
             self.say("%s: %d" % (what, n))
         return self.builder
 
-    def grind_edges(self, part, table, position, rotation, edges):
+    def grind_edges(self, part, table, position, rotation, edges, mirrored=False):
         if part.edge_tags is None:
             return
-        world = [to_gltf(tuple(a + b for a, b in zip(L.quat_rotate(rotation, p), position))) for p in part.positions]
+        world = [to_gltf(tuple(a + b for a, b in zip(L.quat_rotate(rotation, mirror(p) if mirrored else p), position))) for p in part.positions]
         matis = [k for k in (table.kids if table is not None else []) if k.tag == b"MATI"]
         sounds = [self.material_texture(m)[1] for m in matis]
         for f, face in enumerate(part.faces):
@@ -590,7 +797,9 @@ def cmd_selftest(args):
                                 for r in p.face_tags.records})
                 spawn = next((tuple(round(v, 4) for v in p.position) for p in dat.points if p.kind == W.SPAWN and p.name == W.PLAYER_ONE), None)
                 skies = sum(1 for i in ins.instances if i.flags & C.INSTANCE_FLAG_SKY)
-                globals_point = any(p.kind == W.GLOBALS for p in dat.points)
+                # the clear colour and the fog the game shows (AI's defaults without a Globals point, written out by
+                # the second conversion)
+                globals_point = level_globals(game, dat.points)
                 # the props: each object's name, its whole name's hash (an exported name the field cut keeps the stock
                 # word in the mesh's extras), its ZDYN, its instances
                 props = C.prop_terms(geo, ins, R)

@@ -4,6 +4,8 @@ statically recompiled with PS2Recomp. It holds no game data: at first start it a
 %APPDATA%\@APP_NAME@.
 
 Settings, controls, saves, mods and logs: %APPDATA%\@APP_NAME@
+To keep all of it in this folder instead (nothing in %APPDATA%): Settings > Games >
+Keep Files > Beside the App. The app moves it and starts again.
 Full screen: Alt+Enter or F11. Settings: the game's own menus
 (Options > Settings, or Settings in the pause menu).
 

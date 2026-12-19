@@ -875,6 +875,45 @@ void register_host_input_tests()
             t.Equals(none.buttons, static_cast<uint16_t>(0), "absent pad: nothing pressed");
         });
 
+        tc.Run("Android's Back in a game: Start while play runs, Triangle in its menus, a press each", [](TestCase &t)
+               {
+            t.IsTrue(backPadButton(true) == kStart, "play runs: Start, the pause menu");
+            t.IsTrue(backPadButton(false) == kTriangle, "a menu: Triangle, its way back");
+
+            BackPresses back;
+            bool playing = true;
+            int asked = 0;
+            const auto read = [&]() { return back.read([&]() { ++asked; return playing; }); };
+            t.Equals(read(), -1, "nothing pressed");
+            t.Equals(asked, 0, "and the game is not asked");
+            back.add();
+            back.add();
+            for (int i = 0; i < BackPresses::kReads; ++i)
+                t.Equals(read(), static_cast<int>(kStart), "the first: Start held");
+            playing = false; // (the pause menu is up)
+            for (int i = 0; i < BackPresses::kReads; ++i)
+                t.Equals(read(), -1, "released between the two");
+            for (int i = 0; i < BackPresses::kReads; ++i)
+                t.Equals(read(), static_cast<int>(kTriangle), "the second, in the pause menu: Triangle");
+            for (int i = 0; i < 2 * BackPresses::kReads; ++i)
+                t.Equals(read(), -1, "released, and no third");
+            t.Equals(asked, 2, "asked once a press");
+
+            for (int i = 0; i < 10; ++i)
+                back.add();
+            int presses = 0;
+            for (int i = 0, last = -1; i < 100; ++i)
+            {
+                const int now = read();
+                presses += now >= 0 && last < 0 ? 1 : 0;
+                last = now;
+            }
+            t.Equals(presses, BackPresses::kMostWaiting, "many pressed in a load: no more than the most that wait");
+            back.add();
+            back.clear();
+            t.Equals(read(), -1, "cleared");
+        });
+
         tc.Run("pad backend writes the default controls.ini and reports an idle pad; port 1 is empty without a second gamepad", [](TestCase &t)
                {
             const std::filesystem::path path =

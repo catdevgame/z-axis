@@ -1,4 +1,6 @@
 // A level's geometry records (collection/levels/geometry.h).
+#include "collection/levels/rounding.h"
+
 #include "collection/levels/geometry.h"
 
 #include <algorithm>

@@ -57,6 +57,44 @@ namespace ps2_host_input
     };
     const char *padButtonName(int button); // config key, e.g. "cross"
 
+    // Android's Back key (or gesture) in a running game, as a button of its
+    // pad: Start while play runs in a level (the pause menu opens), else
+    // Triangle, the three games' own way back in their menus. Never out of a
+    // game by itself.
+    constexpr PadButton backPadButton(bool playRuns) { return playRuns ? kStart : kTriangle; }
+
+    // The Backs a running game has still to get, as presses of its pad a few
+    // reads long with as many released after each, so that two quick ones
+    // count as two. Which button a press is, is asked as it begins: the
+    // second of two finds the pause menu the first one opened.
+    class BackPresses
+    {
+    public:
+        static constexpr int kReads = 3;
+        static constexpr int kMostWaiting = 2; // (pressed while the game reads no pad, a load)
+        void add();
+        void clear() { *this = {}; }
+        // One read of the pad: the button held in it, -1 for none.
+        template <typename PlayRuns>
+        int read(PlayRuns &&playRuns)
+        {
+            if (m_reads == 0)
+            {
+                if (m_waiting == 0)
+                    return -1;
+                --m_waiting;
+                m_reads = 2 * kReads;
+                m_button = backPadButton(playRuns());
+            }
+            return m_reads-- > kReads ? m_button : -1;
+        }
+
+    private:
+        int m_waiting = 0;
+        int m_reads = 0; // left of the press and its release
+        int m_button = -1;
+    };
+
     // Stick directions a key can push. Stick byte order in the pad report:
     // RX, RY, LX, LY (as in the scePadRead data from byte 4).
     enum StickDirection : int

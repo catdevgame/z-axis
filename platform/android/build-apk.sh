@@ -29,6 +29,11 @@
 # keystore (which must exist; KS_PASS is apksigner's --ks-pass, e.g. file:<path>, KS_ALIAS its key's alias), with no
 # profileable element (adb shell cannot profile it).
 #
+# The build a release's APK is made from is platform/android/build-runner.sh's: configured from the method's file,
+# platform/android/release-build.cmake (LTO off, the debug panel on for the Gamepad Test, the game modules made on the
+# device, the three games), and saying so in the library ("zx-app-build ..."). A RELEASE=1 or TEST=1 APK is checked
+# at the end (tools/checks/release_check.py), which refuses a library built another way: no such APK is left in <out>.
+#
 # The keystore is made on first use (a debug key: the APK is for your own
 # device). The APK is not committed, nor is the icon: [icon] is a square PNG,
 # the Mac app's baseline/icon/square.png (game art, in no commit), resized here;
@@ -191,5 +196,5 @@ CHECK=
 if [ -n "$CHECK" ]; then
     # shellcheck disable=SC2086
     python3 -I "$HERE/../../tools/checks/release_check.py" $CHECK "$OUT" --version "$APP_VERSION" \
-        --tree "$HERE/../.." --build-path "$BUILD" || { echo "build-apk: release-check refuses $OUT (above)" >&2; exit 1; }
+        --tree "$HERE/../.." --build-path "$BUILD" || { rm -f "$OUT"; echo "build-apk: release-check refuses $OUT (above): removed" >&2; exit 1; }
 fi

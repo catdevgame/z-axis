@@ -3,6 +3,7 @@
 #include "zge_photo.h"
 
 #include "machine.h"
+#include "runtime/boot_config.h"
 #include "runtime/host_input.h"
 #include "runtime/pad.h"
 #include "runtime/session.h"
@@ -11,6 +12,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -183,6 +187,34 @@ namespace zge_host::photo
                                ph::setFramingGrid({});
                                PSPadBackend::setFreeInput(false);
                            });
+        readViews();
+    }
+
+    // ZX_PHOTO_VIEWS' places and the setting that picks one (zge_photo.h).
+    void FreeLook::readViews()
+    {
+        views_.clear();
+        view_ = 0;
+        const char *path = zx::boot::text("ZX_PHOTO_VIEWS");
+        if (!path || !*path)
+            return;
+        std::ifstream file(path);
+        for (std::string line; std::getline(file, line);)
+        {
+            ph::FreeCamera view;
+            std::istringstream words(line.substr(0, line.find('#')));
+            if (words >> view.position.x >> view.position.y >> view.position.z >> view.yaw >> view.pitch >> view.fov)
+                views_.push_back(view);
+        }
+        std::cout << "[photo] " << views_.size() << " places from " << path << std::endl;
+        st::Setting pick;
+        pick.key = "photo.view";
+        pick.label = "Place";
+        pick.kind = st::Kind::Range;
+        pick.maxValue = static_cast<int>(views_.size());
+        pick.current = [this]() { return view_.load(); };
+        pick.apply = [this](int value) { view_ = value; };
+        zx::session::addSetting(pick);
     }
 
     void FreeLook::applyPreset()
@@ -267,6 +299,13 @@ namespace zge_host::photo
 
         if (exitRequest_ || tapped("ESCAPE") || padTapped(hi::kCircle) || padTapped(hi::kStart))
             return false;
+
+        if (const int view = view_.load(); view > 0 && static_cast<size_t>(view) <= views_.size())
+        {
+            camera_ = views_[static_cast<size_t>(view) - 1u];
+            roll_ = 0.0f;
+            return true;
+        }
 
         ph::Controls c;
         if (in.focused)

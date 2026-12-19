@@ -8,6 +8,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Display;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -91,6 +93,32 @@ public class GameActivity extends SDLActivity implements DisplayManager.DisplayL
         WindowManager.LayoutParams attributes = getWindow().getAttributes();
         attributes.preferredRefreshRate = sRefreshRate;
         getWindow().setAttributes(attributes);
+    }
+
+    // Back (README "The Back key"): SDL has it as a key from the gesture, the
+    // navigation bar and a keyboard, but takes a gamepad's for the pad's own
+    // Back button, Select. A handheld's Back key is on its gamepad (the Thor's),
+    // beside a Select button: that one goes to SDL as the others do. A gamepad
+    // with no Select sends its View or Back button so, and keeps SDL's way; the
+    // Back that Android makes of a button nobody took (FLAG_FALLBACK, a B) is
+    // SDL's to drop.
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !mBrokenLibraries
+                && (event.getFlags() & KeyEvent.FLAG_FALLBACK) == 0 && hasSelect(event.getDevice())) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                onNativeKeyDown(KeyEvent.KEYCODE_BACK);
+            } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                onNativeKeyUp(KeyEvent.KEYCODE_BACK);
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private static boolean hasSelect(InputDevice device) {
+        return device != null && device.supportsSource(InputDevice.SOURCE_GAMEPAD)
+                && device.hasKeys(KeyEvent.KEYCODE_BUTTON_SELECT)[0];
     }
 
     @Override

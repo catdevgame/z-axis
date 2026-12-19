@@ -34,6 +34,8 @@ logs or caches) into one zip where the player puts it; Import From a File takes 
 | `AndroidManifest.xml` | the app's manifest (package `io.github.catdevgame.zaxiscollection`, label Z-Axis Collection) |
 | `src/` | the Java: `GameActivity`, `SecondScreenPanel` and `Documents` (the system's documents UI for the setup's discs and the saves' file) |
 | `build-ffmpeg.sh` | the minimal static FFmpeg of the Mac and Windows builds, built once with the NDK |
+| `release-build.cmake` | how the app players install is built: the cache its configure starts from (LTO off, the debug panel on, the game modules made on the device, the three games) |
+| `build-runner.sh` | the runner built that way (`libzx-runner.so`, the recompiler, the game code's tools) |
 | `build-apk.sh` | the APK from a cross-built `libzx-runner.so`, SDL's Java and ours |
 | `push-game.sh` | the games' files onto the device (`files/games/<id>/`), and each game's panel `.pmap` files |
 
@@ -70,25 +72,33 @@ platform/android/build-apk.sh <build dir> <SDL3 source dir> <out.apk> [keystore]
 The shaders are the HLSL compiled through the NDK's glslc (`GS_SPIRV=1`). An Android build is the app's flavour
 (`ZX_DEV_CHECKS` OFF by default there: no checkers' machinery, docs/DEVTOOLS.md "Two flavours").
 
-The app players install (no game code, the game code's tools in it) adds `-DZX_GAME_MODULES=shared
--DZX_ANDROID_RECOMPILER=ON` to the configure and `ps2_recomp` to the build, then stages the tools from the unpacked
-Android LLVM archive and gives them to the APK:
+The app players install (no game code, the game code's tools in it) is built by `build-runner.sh`, from the
+method's own file, `release-build.cmake`: LTO off, the debug panel on (Settings > Controls > Gamepad Test is the
+panel), `-DZX_GAME_MODULES=shared -DZX_ANDROID_RECOMPILER=ON`, the app's flavour and the three games with their
+save folders. It configures, builds `zx-runner` and `ps2_recomp`, and with `LLVM` stages the game code's tools from
+the unpacked Android LLVM archive (`third_party/toolchain/llvm.lock`, `archive-android-arm64`):
 
 ```sh
-ninja -C <build dir> zx-runner ps2_recomp
-python3 third_party/toolchain/stage_game_code_tools.py <tools dir> --llvm <unpacked 23.1.5-android-arm64 archive> \
-    --recompiler <build dir>/recompiler/ps2xRecomp/ps2_recomp --sse2neon <build dir>/_deps/sse2neon-src/sse2neon.h \
-    --tree-games . --android $ANDROID_HOME/ndk/<version>/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf
-GAME_CODE_TOOLS=<tools dir> platform/android/build-apk.sh <build dir> <SDL3 source dir> <out.apk> ...
+platform/android/build-ffmpeg.sh <ffmpeg-9.0.2.tar.xz> <work dir> <prefix>
+LLVM=<unpacked 23.1.5-android-arm64 archive> platform/android/build-runner.sh <build dir> <prefix>
+GAME_CODE_TOOLS=<build dir>/game-code-tools platform/android/build-apk.sh <build dir> <build dir>/_deps/sdl3-src <out.apk> ...
 ```
+
+The runner says how it was built: one line in the library and at the start of the app's log, `zx-app-build
+config=Release lto=off debug-ui=on game-modules=shared dev-checks=off games=<digest of the games' list>`. `build-apk.sh` ends with the
+release check (`tools/checks/release_check.py --apk`, for `RELEASE=1` and for `TEST=1`), which refuses an APK whose
+runner says anything but what `release-build.cmake` gives: an APK built another way (LTO on, no debug panel, a
+game's save folders missing) is no release, and a change of the method is a change of that file. `build-runner.sh`
+takes more `-D` arguments (`-DZX_APP_VERSION=<x.y.z>`), but none of the method's.
 
 The version (the menu's, the system's versionName and versionCode) is the tree's `VERSION.txt`: the build takes it
 unless configured with another `-DZX_APP_VERSION`, and `build-apk.sh` takes the native library's (`APP_VERSION`
 must match it); a `RELEASE=1` APK is the tree's version or none.
 
-A release's APK is built so from a clone of the public repository (no game files, none of the workshop's), with
-`RELEASE=1 KS_PASS=file:<the key's password file> KS_ALIAS=zaxis-collection` and the collection's release keystore
-(kept apart from every repository) as the keystore: no profileable element, packed at zip's highest level.
+A release's APK is built so (`build-runner.sh`, then `build-apk.sh`) from a clone of the public repository (no game
+files, none of the workshop's), with `RELEASE=1 KS_PASS=file:<the key's password file> KS_ALIAS=zaxis-collection` and
+the collection's release keystore (kept apart from every repository) as the keystore: no profileable element, packed
+at zip's highest level.
 
 `APP_ID=<id>` gives the APK another application id (another app, with its own files folder; the classes keep
 their package), `APP_LABEL` another name under its icon (`TEST=1`: both for a test build, the id
@@ -120,6 +130,29 @@ the process only, and it reads `cmd` every vsync through the sdcard's FUSE, so l
 measurements. `ZX_DEV_START_LEVEL` and `ZX_DEV_START_SKATE` reach and skate a level without it.
 `ZX_SECOND_SCREEN=off` leaves a second display unused (GameActivity reads it from the same file): a dual-screen
 device runs as a single-screen one, with the bottom screen over the game by its shortcut (M, L3+R2).
+`ZX_GPU_BARE=1` runs any device as a GPU without BC textures and without clip distances (ARM's Mali, a Galaxy
+tablet's): replacement pictures decoded when uploaded, the shaders' copies without a clip distance
+(docs/GPU_BACKEND.md).
+
+## The Back key
+
+Android's Back, the key or the gesture, goes one step back and never out of a running game:
+
+| Where | What Back does |
+|---|---|
+| The collection's menu, its pages, a setup running, a recording, photo mode, a binding waiting for its key | what Escape does |
+| The menu's top with Quit or Settings chosen (Escape does nothing there) | Android's own leaving: the app goes to the background |
+| A game, play running | Start: the pause menu |
+| A game, its pause menu or any other menu | Triangle: back, or play goes on |
+
+SDL has the key as `SDL_SCANCODE_AC_BACK`; `host_sdl.cpp` gives it as Escape and `InputFrame::back`, and
+`runtime/pad.cpp` presses the game's pad for it (`host_input.h` `backPadButton`, `BackPresses`; the log says
+`[input] Back: start` or `triangle`). Whether play runs is the game's to say (`PSPadBackend::setPlayRuns`,
+`zge_settings_open.cpp`). Aggressive Inline's pause menu takes Triangle itself; Dave Mirra BMX 2's and BMX XXX's have no
+way back of their own, so on Android their scripts get one, the menu's Continue (`patchPauseBack`). A handheld's Back key on its gamepad (the Thor's), which SDL takes for Select, is sent as
+Back by `GameActivity.dispatchKeyEvent` if the gamepad has a Select button of its own. A controller's B is a gamepad
+button only: SDL takes it, so Android makes no Back of it, and SDL drops such a Back (`FLAG_FALLBACK`) were one to
+come.
 
 ## How it runs on the device
 

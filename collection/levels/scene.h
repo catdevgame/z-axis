@@ -25,6 +25,7 @@ namespace zx::app::levels
     {
         static constexpr uint32_t kCollides = 0x2;
         static constexpr uint32_t kNoCollision = 0x10;
+        static constexpr uint32_t kMirrored = 0x400; // its matrix's world x negated (engine/zge/scene/geometry_nodes.cpp)
 
         uint32_t flags = 0;
         Quat rotation{0.0, 0.0, 0.0, 1.0};
@@ -42,6 +43,11 @@ namespace zx::app::levels
 
         static Instance read(const Bytes &data, std::optional<Bytes> tags, Engine engine);
         Bytes write(Engine engine) const;
+        // A point of its object in the world (its parent's space).
+        Vec3 world(const Vec3 &p) const;
+        // It mirrored: it was made with the turn after the mirroring
+        // (mirrorTurn of the one it is written with).
+        void setMirrored(const GeoHeader &object);
         // An instance of the object at `position`, its world box the object's
         // bounds turned (all eight corners), its id its name's hash.
         static Instance make(const std::string &name, const GeoHeader &object, const Vec3 &position, const Quat &rotation,

@@ -328,6 +328,17 @@ namespace aggressive
         ee::Local<Vec4> fromEye;
         ee::Local<Vec4> up;
         ee::Local<Vec4> side;
+        // The working words the original keeps in its frame, left there as it
+        // leaves them: a later call reads them in a local it never sets.
+        ee::Local<ee::Ptr<ee::Float>> keptLength;
+        ee::Local<ee::Ptr<const Vec4>> axis;           // the swing's axis, none before the first wall
+        ee::Local<uint32_t> count;                     // the swing's passes, then the probes
+        ee::Local<uint32_t> done;                      // the swing is over
+        ee::Local<ee::Ptr<const Vec4>> keptLookAt;     // the look-at point's address (twice), the direction's,
+        ee::Local<ee::Ptr<Vec4>> keptDirection;        // the vector to the eye's and the side's
+        ee::Local<ee::Ptr<Vec4>> keptToEye;
+        ee::Local<ee::Ptr<Vec4>> keptSide;
+        ee::Local<ee::Ptr<const Vec4>> keptLookAtAgain;
         Vec4 &eye = *wantedEye;
         const Vec4 &lookAt = camera->lookAt;
         const ee::Ptr<Player> player = camera->player;
@@ -335,6 +346,8 @@ namespace aggressive
             return zge::collisionQuery(static_cast<uint32_t>(zge::CollisionKind::Segment), sweep, kEyeSweep, 0, 0, skipped, results, 0);
         };
 
+        *keptLength = length;
+        *axis = nullptr;
         skipped[0] = ee::Address(zge::sceneObject(zge::sceneOf(player->node))); // the skip list's word
         if (player->state == State::Skitch)
         {
@@ -353,8 +366,13 @@ namespace aggressive
         }
         if (!atLookAt)
         {
+            *keptToEye = &*toEye;
+            *keptLookAtAgain = &lookAt;
+            *keptLookAt = &lookAt;
             *toEye = eye - lookAt;
+            *keptDirection = &*direction;
             *direction = zge::unit(*toEye);
+            *keptSide = &*side;
 
             // Swing the eye round walls between it and the look-at point.
             ee::Float lastSide = 2.0f;         // 2: no wall's side yet
@@ -362,20 +380,19 @@ namespace aggressive
             const ee::Float minDistance = 2.0f;
             ee::Float turns = 0.0f;
             ee::Float degrees = 0.0f;          // 1 once an axis is chosen
-            const Vec4 *axis = nullptr;
-            uint32_t pass = 0;
-            bool done = false;
+            *count = 0;
+            *done = 0;
             for (;;)
             {
-                pass = (pass + 1) & 0xFFu;
+                *count = (*count + 1) & 0xFFu;
                 *toEye = *direction * *g_pastEye;
                 sweep->end = *toEye + eye;
                 sweep->start = lookAt;
                 *scratch = lookAt - eye;
                 if (zge::vec3Length(&scratch->xyz()) < minDistance)
-                    done = true;
+                    *done = 1;
                 if (!sweepHits())
-                    done = true;
+                    *done = 1;
                 else
                 {
                     *hit = firstHit(*results).point;
@@ -390,7 +407,7 @@ namespace aggressive
                     {
                         // A wall in the way: the eye goes to it.
                         eye = *hit;
-                        done = true;
+                        *done = 1;
                     }
                     else
                     {
@@ -410,22 +427,22 @@ namespace aggressive
                                 else
                                     right = player->state == State::Skitch;
                             }
-                            axis = right ? &player->axes.right : &player->axes.up;
+                            *axis = right ? &player->axes.right : &player->axes.up;
                             degrees = 1.0f;
                         }
                         *scratch = zge::unit(*fromEye);
                         const ee::Float square = *g_square;
-                        const auto across = [&](const Vec4 &v) { return ee::abs(zge::dot(v, *axis)) < square; };
-                        if (player->state == State::Stand || !across(*scratch) || !across(*normal) || pass >= 9)
+                        const auto across = [&](const Vec4 &v) { return ee::abs(zge::dot(v, **axis)) < square; };
+                        if (player->state == State::Stand || !across(*scratch) || !across(*normal) || *count >= 9)
                         {
                             eye = *hit;
-                            done = true;
+                            *done = 1;
                         }
                         else
                         {
                             // Which side of the wall the eye is on; a turn more
                             // each time it changes (and the first time).
-                            *side = zge::cross(*axis, *fromEye);
+                            *side = zge::cross(**axis, *fromEye);
                             *side = zge::unit(*side);
                             const ee::Float wallSide = zge::dot(*normal, *side);
                             bool turn = ee::Float(0.0f) < wallSide && lastSide < ee::Float(0.0f);
@@ -442,14 +459,14 @@ namespace aggressive
                             }
                             const ee::Float step = lastSide < ee::Float(0.0f) ? degrees * ee::Float(20.0f)
                                                                               : degrees * ee::Float(-20.0f);
-                            aggressive::skater::rotateAbout(fromEye, axis, turns * step);
+                            aggressive::skater::rotateAbout(fromEye, *axis, turns * step);
                             eye = lookAt - *fromEye;
                             *toEye = eye - lookAt;
                             *direction = zge::unit(*toEye);
                         }
                     }
                 }
-                if (done)
+                if (*done)
                     break;
             }
 
@@ -462,11 +479,11 @@ namespace aggressive
             *fromEye = *direction * ee::Float(1.5f);
             const ee::Float probeUp = *g_gameType == GameType::SplitScreen ? ee::Float(2.5f) : *g_probeUp;
             *up = *up * probeUp;
-            for (uint32_t probe = 0; probe < 5; ++probe)
+            for (*count = 0; *count < 5; ++*count)
             {
                 Vec4 &end = sweep->end;
                 sweep->start = eye;
-                switch (probe)
+                switch (*count)
                 {
                 case 0: end = eye - *up; break;
                 case 1: end = eye - *up, end = end - *side; break;

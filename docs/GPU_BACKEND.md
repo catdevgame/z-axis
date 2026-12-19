@@ -10,7 +10,7 @@ or SPIR-V at build time).
 
 It draws the three games on the GPU and the window shows the upscaled picture
 straight from it (no read-back), with widescreen, movies and the front end. It
-is the app's default (GPU at 3x, 2x on Android; `settings.ini` without a
+is the app's default (GPU at 3x, 2x on Android, there 2 by 3 with Full Height; `settings.ini` without a
 `renderer` line), and two Display settings switch it while the game runs
 (Renderer CPU or GPU, Resolution Native to 4x). It is not bit-exact: that is
 the CPU renderer's job, and the developer runner and the test tools use the
@@ -45,6 +45,7 @@ ZX_GS_BACKEND=gpu ZX_GS_SCALE=3 zx-runner ...
 | `ZX_GS_GPU_TRACE=1` | logs every target load, write-back and shrink with its cause |
 | `ZX_GS_GPU_DEBUG=1` | SDL_GPU validation (private device only) |
 | `ZX_GS_DECODE_PACK_BLOCKS=1` | replacement pictures in BC1, BC2, BC3 and BC7 (texture packs' DDS pictures, the Xbox pictures' BC2) decoded to RGBA8 when uploaded, as on a device that samples none of those formats |
+| `ZX_GPU_BARE=1` | the process's (Android: a line of `files/zx-env.txt`): any GPU as one without block formats and without clip distances (ARM's Mali; `gs/gs_gpu_formats.h`), for checks with no such device at hand. Replacement pictures are decoded as with `ZX_GS_DECODE_PACK_BLOCKS=1`, and on Vulkan the device is made without `shaderClipDistance`, so the SPIR-V shaders' `GS_PLAIN_VARYINGS` copies run (the log's `[host] ZX_GPU_BARE: the device is made without clip distances (vulkan)`). Metal and Direct3D 12 have no such copies: there it decodes the pictures only, and says so |
 | `ZX_GS_NO_TEXTURE_POOL=1`, `ZX_GS_NO_TEXTURE_STOCK=1`, `ZX_GS_MESH_BUFFER_EACH=1` | for comparison (see "GPU objects made off the GS worker"): textures given back are released, no textures made ahead, a buffer per native mesh |
 | `ZX_GPU_TEXTURE_CHECK=1` | texture handle check (gs/gs_gpu_texture_check.h, the GS renderer's and the window's textures): released handles kept 2 s, a destroyed target's handle replaced by a token kept 2 s, and any bind, blit, copy, upload, download or target use of either (or of a null or never-made handle) reported on stderr as `[gpu-check] ...` with the stacks of the use and of the release; a count when the device goes. Off by default (then the plain SDL calls) |
 
@@ -174,11 +175,26 @@ CLUTs stay as they are, the GPU renderer only draws another picture.
   Inline repeats one picture of an atlas, the shader wraps in the cell). Render
   targets used as textures are never replaced.
 - **Upload:** BC2 (DXT3) with its mip chain, or RGBA8 (a texture pack's
-  DDS pictures also BC1, BC3 and BC7 with the levels the file has, decoded
-  to RGBA8 on a device that does not sample that format), uploaded on first
+  DDS pictures also BC1, BC3 and BC7 with the levels the file has), uploaded on first
   use (one GPU texture per picture; a texture and its PS2 mip levels share
   one), at most 24 MB per presented frame (the PS2 texture is drawn until
   its turn). Given back when the registry drops the picture.
+- **A GPU that samples no block formats** (ARM's Mali: `gs/gs_gpu_formats.h`;
+  the log's `[gs-gpu] replacement pictures in BC1, BC2, BC3 and BC7 (the
+  device samples none) are decoded to RGBA8 when uploaded`): a picture in a
+  format the device does not sample is decoded at its upload (bcdec, the
+  texels Direct3D specifies) and drawn as RGBA8, the Xbox pictures and a
+  pack's alike. On the GPU it then holds 4 bytes a texel: 4 times BC2, BC3
+  and BC7, 8 times BC1, what a pack of PNG pictures holds on any device.
+  The uploads' budgets count the decoded bytes, so a frame takes a quarter
+  or an eighth of the texels. Measured in Aggressive Inline's Movie Lot
+  with the Xbox pictures (96 held: 6.3 MB as BC2, 25.1 MB decoded): the
+  level's 93 are decoded in its first frame, 6.6 ms on an M-series Mac and
+  17.6 ms on the Thor (`ZX_GS_STATS=1`: `repl-decode=count/us`). The
+  picture is the GPU's own but for its decoder's rounding: one game state
+  drawn both ways with anti-aliasing off differs by 1 or 2 of 255 in a
+  sixth of the pixels and by more in 8 of 1,228,800 (the Thor's Adreno),
+  in none of 307,200 (the Mac); FXAA's edge test makes that a few hundred.
 - **Sampling** (texture kind 3): normalized coordinates u / TW, v / TH, so
   a picture of any size maps onto the PS2 UV space; trilinear with 8x
   anisotropic filtering whatever the game's filter, the mip level from the
@@ -195,8 +211,9 @@ CLUTs stay as they are, the GPU renderer only draws another picture.
   surfaces red; 2: indexed textures without a picture blue),
   `ZX_GS_REPL_NO_MIPS=1`, `ZX_GS_REPL_LOD_BIAS=<f>`,
   `ZX_GS_REPL_NO_ANISO=1`; `ZX_GS_STATS=1` adds replaced primitives,
-  bytes uploaded, the pictures held on the GPU, the draws found by a note
-  and the notes held. `ZX_TRACE_TEXTURE_REPLACE=3` also logs each note.
+  bytes uploaded, the pictures held on the GPU (`repl-gpu=count/KB`), the
+  pictures decoded for a GPU without their format and the decode's time
+  (`repl-decode=count/us`), the draws found by a note and the notes held. `ZX_TRACE_TEXTURE_REPLACE=3` also logs each note.
 - **Texture packs** (`runtime/texture_pack.h`, docs/SETTINGS.md "Texture packs"): a draw's
   texture is named as PCSX2 names it (XXH3-64 of its GS memory blocks or of its texels read
   out, of its palette as 32-bit entries, PSM/TW/TH/TEXA, a region from CLAMP; a mipmapped one
@@ -604,7 +621,9 @@ without it. The arithmetic is `gs/gs_interpolate.h` (unit tests
   followInterpolation) as with `render_path = records`, unless the
   render path is strict. DM2 shows the buffer it drew a frame before: the
   picture between replays the steps that drew what the frame shows
-  (`PresentStep::ownDrawing`).
+  (`PresentStep::ownDrawing`), from the frames before the two shown: three
+  frames in a row, so four are held for such a game (three for the others;
+  with three, a window one frame behind the renderer had no pair).
 - **Not made** (the window shows a frame as it is, counted by reason,
   `gs_interpolate::Skip`): a camera cut (the engine's cameraCut rule: more
   than 7 units or 20 degrees in a frame), nothing moved (menus, movies,
@@ -612,7 +631,11 @@ without it. The arithmetic is `gs/gs_interpolate.h` (unit tests
   rasterizer, resized a target or had a texture written while held, the last
   picture between before the last still on the GPU (budget: one may be in flight), the next
   frame not made in time, no frame before. A draw without a match in A or
-  whose node moved more than 7 units is drawn where B has it.
+  whose node moved more than 7 units is drawn where B has it in the world,
+  seen by its view's camera at t (a part of the level that came into view
+  stood half a frame of the camera's motion off the scene for a refresh:
+  BMX XXX's far buildings in a turn); with a camera of its own, or the
+  sky's, as B has it (`ZX_INTERP_LEAVE=u`: all as B has them).
 - **When a refresh shows what** (`runtime/frame_interpolation.h`): the game one frame before the refresh, in
   vblank ticks. On a display in a whole ratio to the game's (120 Hz) the vblanks are phase-locked to the
   refreshes and the delay is one frame less the lock's offset; on any other (75, 144, 165 Hz) it is one frame plus
@@ -623,16 +646,48 @@ without it. The arithmetic is `gs/gs_interpolate.h` (unit tests
   Refresh on, variable refresh wins (each game frame shown when it is ready, as without interpolation; the
   renderer keeps no frames for it). Before a refresh is measured the display mode's rate starts it
   (`ps2_host::displayRefreshNs`).
+- **A host too slow for the game's rate** (the game under 60: its vblanks come as fast as the frames are made, in
+  slow motion). The display time moves at the rate the vblanks really come at (`gs_display_clock.h`'s
+  `VblankPeriod`: the middle of the last eight intervals when six of them are over an eighth away from the paced
+  mean on one side), never past the next vblank, which has not come (`VblankClock::tickAt`), and never back
+  (`DisplayTime`); the 120 Hz lock's delay is used only at the PS2's rate (`VblankClock::nominal`). Before, the
+  display time ran at 60 between two vblanks and fell back at the next: with AI at 36 a second on a 120 Hz window
+  18 % of the refreshes showed an earlier picture than the one before and 25 % repeated one; now none and 1 %,
+  and the shown times are 0.09 of a game frame off a straight line (RMS) where they were 0.21, and 0.30 with the
+  setting off (interp4: `ZX_GS_STALL_MS=22`, `tools/checks/interp_steps.py`; `ZX_INTERP_CLOCK=old` is the clock as
+  it was, for such comparisons).
+- **A pair's last picture again.** When no picture can be made for a pair that has had one (the older frame no
+  longer held because the window is a frame behind, a frame that is not replayable, the last picture still on the
+  GPU), `GSGpuBackend::PresentBetween` gives the pair's last picture again with the reason: the frame as it is
+  would be a step back from it (the report's `shown again`, the refresh log's `again`).
+- **The frame before in a picture between.** A game that draws the last frame over the new one (Motion Blur: AI,
+  BMX XXX) reads it from the other display buffer. The replay starts its targets from the newer frame's start
+  copies, where that buffer holds the last real frame: the blur's trail stood where the real frame has it while
+  the scene moved. So the display buffers a picture between ends with are kept (`Interp::kept`, four), and the
+  next pair's picture starts those buffers from the kept one nearest its t when that is nearer the time it wants
+  than the real frame is: the pictures between follow one another as the real frames do, each with the trail of
+  the one before. `ZX_INTERP_LEAVE=k` turns it off (the report's `from the picture before` counts them).
 - **Checks.** `zx-gsreplay TRACE OUT --gpu --between 0.5,1` replays a trace as
   the frame queue makes it and after each frame the pictures between it and
   the one before: at 1 the replay of the frame's own steps must give the
   frame's picture exactly (`ZX_INTERP_FORCE=1` makes them at cuts and
   still frames too; `ZX_INTERP_MATH_AT_ONE=1` runs the matrices at 1 as
   well). `ZX_INTERP_TIMING=1` times each picture between alone on the GPU
-  (the queue idle first). The runner's `ZX_PERF_LOG` prints `[interp]`
+  (the queue idle first). `--truth` measures the pictures between against real frames: the picture half way
+  between frames n - 1 and n + 1 against frame n (a game at half its rate), beside the two held frames and their
+  blend (docs/GS_REPLAY.md; `ZX_INTERP_HOLD=4` for DM2, which shows what it drew a frame before).
+  `ZX_INTERP_TINT=1|2|3` tints a class of draws green in the pictures between: native draws left where the newer
+  frame has them, Z-tested GS-path primitives left, those reprojected by the camera. The runner's
+  `ZX_INTERP_LOG=<file>` writes a line a refresh (display time, the shown frame, the next, t, what was shown);
+  `tools/checks/interp_steps.py` reads it: how evenly the game's time moves on the display, against the same
+  refreshes without the pictures between. `ZX_GS_STALL_MS=<n>` or `<a>-<b>` makes every frame take that much
+  longer to make (a host too slow for 60). The runner's `ZX_PERF_LOG` prints `[interp]`
   lines: pictures between, the reasons, refresh intervals and how long after
   a frame was made it was first seen and seen whole, each frame's lag after its vblank and the time making its
-  picture took. Headless runs with `ZX_PRESENT_HZ=75` time it at 75 Hz without a window.
+  picture took. Headless runs with `ZX_PRESENT_HZ=75` time it at 75 Hz without a window (no pictures between:
+  no GPU device of the window's); with a window and `ZX_PRESENT_OFFSCREEN=1` the window is never shown and takes
+  no focus (on the Mac no Dock icon), and the pictures between are made as on a display of that rate. On Windows
+  only in a logged-on session: from a remote shell no swapchain can be made (0x887A0022) and the runner ends at once.
 
 ### Full height
 

@@ -481,15 +481,22 @@ namespace zx::collection
         std::shared_ptr<const Image> preview; // its picture, null for none
         int game = -1;         // the player's game (the Boot action's)
         int map = -1;          // the app's index of it (the Boot action's)
+        // The group it is listed in, its Heading ("Your Maps", "From BMX
+        // XXX"): "" none. Maps of one group follow each other.
+        std::string group;
+        bool stock = false;     // a game's own level, from its disc (no author, no folder to name)
+        bool converted = false; // made in another game: converted when it starts
     };
     // The map page's rows for the player's game `gameTitle`: a Heading, then
     // a row per map, each map once whatever game it was made in: an Action
     // (its Boot) for a playable one, its help saying where it was made and
-    // by whom, the same line for every player's game; a Note for one the game cannot
-    // start (with why: a conversion that failed says its reason); a Note
-    // when there is none (`folder`: where maps go). `lends`: whether the
-    // game lends a slot this setup can start (false: one Note saying so, or
-    // `why` when given, instead of the maps).
+    // by whom (a stock level: that it is the game's own, or converted when
+    // it starts); a Note for one the game cannot start (with why: a
+    // conversion that failed says its reason); a Note when there is none
+    // (`folder`: where maps go). Each group of maps (MapChoice::group) has
+    // its Heading over it. `lends`: whether the game lends a slot this
+    // setup can start (false: one Note saying so, or `why` when given,
+    // instead of the maps).
     std::vector<SettingsRow> freeplayMapRows(const std::vector<MapChoice> &maps, const std::string &gameTitle,
                                              const std::string &folder, bool lends, const std::string &why = {});
 
@@ -553,6 +560,10 @@ namespace zx::collection
         // page's selection is on Back.
         int freeplayGame() const { return m_freeplayGame; }
         bool freeplayOnBack() const { return m_playerOnBack; }
+        // The menu's top with nothing left for Back to do (it goes from the
+        // cards to Quit, and Quit or Settings is chosen already): Android's
+        // Back then leaves the app as Android leaves one.
+        bool backLeaves() const { return m_state == State::Menu && m_page == MenuPage::Tiles && m_selection >= tileCount(); }
         // The games the player page offers (their indices, in tile order):
         // those whose custom maps start with the setup as it is (every game
         // until set). A player no longer offered is left for the first one
